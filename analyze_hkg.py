@@ -1,53 +1,32 @@
 import os
+import time
 import json
 import datetime
 import requests
 from google import genai
 
-AS_API_TOKEN = os.environ["AIRLINESIM_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-MY_AIRLINE_CODE = "AAH"  # <-- Replace with your airline code
+AS_API_KEY = os.environ["AIRLINESIM_TOKEN"].strip()
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+
+MY_AIRLINE_CODE = "AAH"      # <-- Replace with your airline's IATA/ICAO code
+MY_ENTERPRISE_ID = 9999      # <-- Replace with your numeric enterprise ID in Paine
 
 BASE_URL = "https://paine.airlinesim.aero/api/v2/distribution-system/trips"
 AIRPORTS_FILE = "airports.json"
 HEADERS = {
     "accept": "application/json",
-    "Authorization": f"Bearer {AS_API_TOKEN}",
+    "X-Api-Key": AS_API_KEY,
 }
 
-# Define your target HKG transfer city pairs using standard IATA codes
+# Add your target HKG transfer city pairs here
 ROUTES = [
     {"origin": "SYD", "destination": "LHR", "serviceClass": "Y"},
     {"origin": "LHR", "destination": "SYD", "serviceClass": "Y"},
-    # {"origin": "MEL", "destination": "CDG", "serviceClass": "Y"},
-    # {"origin": "NRT", "destination": "FRA", "serviceClass": "C"},
 ]
 
 def load_airports():
-    if os.path.exists(AIRPORTS_FILE):
-        with open(AIRPORTS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
-
-def save_airports(airports_db):
-    with open(AIRPORTS_FILE, "w", encoding="utf-8") as f:
-        json.dump(dict(sorted(airports_db.items())), f, indent=2)
-
-def harvest_included_airports(raw_json, airports_db):
-    """Automatically adds any new airports seen in `included` to airports.json."""
-    updated = False
-    for group in raw_json.get("included", []):
-        if group.get("_template") == "/api/v2/airports/{id}":
-            for ap in group.get("resources", {}).values():
-                code = ap.get("iataCode", "").upper()
-                if code and code not in airports_db:
-                    airports_db[code] = {
-                        "id": ap["id"],
-                        "name": ap.get("shortName", ""),
-                        "countryId": ap.get("country", {}).get("id"),
-                    }
-                    updated = True
-    return updated
+    with open(AIRPORTS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 def build_lookup(included_list):
     return {g.get("_template", ""): g.get("resources", {}) for g in included_list}
@@ -66,9 +45,9 @@ def parse_trips(raw_json):
         involves_me = False
 
         for itin in trip.get("itineraries", []):
-            carrier_id = str(itin["carrier"]["id"])
-            carrier_code = enterprises.get(carrier_id, {}).get("code", carrier_id)
-            if carrier_code == MY_AIRLINE_CODE:
+            carrier_id = itin["carrier"]["id"]
+            carrier_code = enterprises.get(str(carrier_id), {}).get("code", str(carrier_id))
+            if carrier_id == MY_ENTERPRISE_ID or carrier_code == MY_AIRLINE_CODE:
                 involves_me = True
 
             seg_codes, flight_nums, equip_list = [], [], []
@@ -81,10 +60,14 @@ def parse_trips(raw_json):
                     seg_codes.append(orig)
                 seg_codes.append(dest)
 
-                f_obj = flights.get(str(seg["flight"]["id"]), {})
-                flight_nums.append(f_obj.get("code", "?"))
-                eq_id = str(f_obj.get("equipment", {}).get("id", ""))
-                equip_list.append(aircraft.get(eq_id, {}).get("code", "?"))
+                if seg.get("flight"):
+                    f_obj = flights.get(str(seg["flight"]["id"]), {})
+                    flight_nums.append(f_obj.get("code", "?"))
+                    eq_id = str(f_obj.get("equipment", {}).get("id", ""))
+                    equip_list.append(aircraft.get(eq_id, {}).get("code", "?"))
+                else:
+                    flight_nums.append("GROUND")
+                    equip_list.append("GND")
 
             layover_min = 0
             if len(itin.get("segments", [])) == 2:
@@ -105,7 +88,7 @@ def parse_trips(raw_json):
             })
 
         parsed.append({
-            "orsRank": idx,
+            "rank": idx,
             "totalAS": round(trip["totalPrice"]["millesimal"] / 1000, 2),
             "tripAvail": trip["availability"],
             "viaHKG": involves_hkg,
@@ -118,20 +101,27 @@ def parse_trips(raw_json):
         "trips": parsed,
     }
 
-def fetch_trips(origin_id, dest_id, service_class):
+def fetch_trips(origin_id, dest_id, service_class, plating_carrier_id=None):
     params = {
         "originId": origin_id,
         "destinationId": dest_id,
         "serviceClass": service_class,
-        "searchType": "ONE_WAY",  # Gives a clean 1-way leaderboard per direction
-        "capacity": 1,
+        "searchType": "ONEWAY",   # Exact enum from OpenAPI spec
+        "capacity": 1,            # Only bookable options (>=1 seat)
         "maxStops": 1,
         "useGroundNetwork": "true",
-        "matchInboundCarrier": "false",
+        "sort": "neutral",
         "page": 0,
-        "pageSize": 50,
+        "pageSize": 50,           # Max allowed by OpenAPI spec
     }
+    if plating_carrier_id:
+        params["platingCarrierIds"] = plating_carrier_id
+
     resp = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=30)
+    if resp.status_code == 429:
+        wait = int(resp.headers.get("Retry-After", 10))
+        time.sleep(wait)
+        resp = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=30)
     resp.raise_for_status()
     return resp.json()
 
@@ -141,48 +131,54 @@ def main():
     os.makedirs("reports", exist_ok=True)
 
     airports_db = load_airports()
-    airports_modified = False
-    clean_market_data = {}
+    market_report_input = {}
 
     for route in ROUTES:
         orig_code = route["origin"].upper()
         dest_code = route["destination"].upper()
-
         if orig_code not in airports_db or dest_code not in airports_db:
-            print(f"Skipping {orig_code}-{dest_code}: missing airport ID in {AIRPORTS_FILE}")
+            print(f"Skipping {orig_code}-{dest_code}: missing from {AIRPORTS_FILE}")
             continue
 
-        route_label = f"{orig_code}-{dest_code}_{route['serviceClass']}"
-        print(f"Fetching {route_label}...")
+        orig_id = airports_db[orig_code]["id"]
+        dest_id = airports_db[dest_code]["id"]
+        label = f"{orig_code}-{dest_code}_{route['serviceClass']}"
+        print(f"Querying {label}...")
 
-        raw = fetch_trips(airports_db[orig_code]["id"], airports_db[dest_code]["id"], route["serviceClass"])
-        if harvest_included_airports(raw, airports_db):
-            airports_modified = True
+        # 1. Top 50 market benchmark
+        raw_market = fetch_trips(orig_id, dest_id, route["serviceClass"])
+        parsed_market = parse_trips(raw_market)
+        time.sleep(1)  # Respect per-account rate limit on expensive trips endpoint
 
-        parsed = parse_trips(raw)
-        clean_market_data[route_label] = parsed
+        # 2. Dedicated query for your own airline's plated options
+        raw_mine = fetch_trips(orig_id, dest_id, route["serviceClass"], plating_carrier_id=MY_ENTERPRISE_ID)
+        parsed_mine = parse_trips(raw_mine)
+        time.sleep(1)
 
-        with open(f"data/{today}_{route_label}.json", "w", encoding="utf-8") as f:
-            json.dump(parsed, f, indent=2)
+        market_report_input[label] = {
+            "top50Market": parsed_market,
+            "myAirlineOptions": parsed_mine,
+        }
 
-    if airports_modified:
-        save_airports(airports_db)
-        print(f"Updated {AIRPORTS_FILE} with newly discovered airports.")
+        with open(f"data/{today}_{label}.json", "w", encoding="utf-8") as f:
+            json.dump(market_report_input[label], f, indent=2)
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = f"""
-You are an AirlineSim revenue management and hub-and-spoke analyst.
-Analyze today's ({today}) ONE_WAY ORS distribution system search results for my airline ({MY_AIRLINE_CODE}) developing transfer traffic at HKG.
+You are an AirlineSim revenue management and hub-and-spoke network analyst.
+Analyze today's ({today}) ONEWAY ORS distribution system results for my airline ({MY_AIRLINE_CODE}, ID {MY_ENTERPRISE_ID}) developing transfer traffic via HKG.
 
-Note: `orsRank` reflects the exact order returned by AirlineSim's ORS engine (1 = highest preference).
+Each directional O&D pair contains:
+- `top50Market`: Top 50 bookable itineraries sorted by AirlineSim's `neutral` ORS preference order.
+- `myAirlineOptions`: All bookable itineraries plated by my airline on this O&D pair.
 
-For each directional city pair:
-1. Identify where my airline (`myAirline: true`) or HKG routings (`viaHKG: true`) rank compared to competing hubs.
-2. Compare fares (`fareAS`), layover times (`layoverMin`), equipment, and seat availability (`avail`).
-3. Recommend concrete price-index adjustments or wave-timing tweaks to capture higher ORS rank without leaving yield on the table.
+For each city pair:
+1. Compare my airline's HKG itineraries against the top competing hubs (e.g., SIN, KUL, CGK, DOH, DXB, DEL) on fare (`fareAS`), total journey time (`hours`), layover duration (`layoverMin`), equipment, and ORS rank.
+2. Identify whether my itineraries appear in `top50Market` and what is holding back rank or load factor (e.g., price index too high, long bank layover, or competitor nonstops).
+3. Recommend specific price-index adjustments or wave-bank timing tweaks to capture higher transfer share at HKG without sacrificing yield.
 
 Market Data:
-{json.dumps(clean_market_data, indent=2)}
+{json.dumps(market_report_input, indent=2)}
 """
 
     response = client.models.generate_content(
