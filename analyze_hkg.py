@@ -107,29 +107,34 @@ def parse_trips(raw_json):
         "trips": parsed,
     }
 
-def fetch_trips(origin_id, dest_id, service_class, plating_carrier_id=None):
+def fetch_trips(origin_id, dest_id, service_class, plating_carrier_id=None, max_retries=5):
     params = {
         "originId": origin_id,
         "destinationId": dest_id,
         "serviceClass": service_class,
-        "searchType": "ONEWAY",   # Exact enum from OpenAPI spec
-        "capacity": 1,            # Only bookable options (>=1 seat)
+        "searchType": "ONEWAY",
+        "capacity": 1,
         "maxStops": 1,
         "useGroundNetwork": "true",
         "sort": "neutral",
         "page": 0,
-        "pageSize": 50,           # Max allowed by OpenAPI spec
+        "pageSize": 50,
     }
     if plating_carrier_id:
         params["platingCarrierIds"] = plating_carrier_id
 
-    resp = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=30)
-    if resp.status_code == 429:
-        wait = int(resp.headers.get("Retry-After", 10))
-        time.sleep(wait)
+    for attempt in range(1, max_retries + 1):
         resp = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+        if resp.status_code == 429:
+            retry_after = int(resp.headers.get("Retry-After", 15))
+            wait_sec = retry_after + 2
+            print(f"Rate limited (429). Waiting {wait_sec}s before retry {attempt}/{max_retries}...")
+            time.sleep(wait_sec)
+            continue
+        resp.raise_for_status()
+        return resp.json()
+
+    raise RuntimeError(f"Exceeded {max_retries} retries due to 429 rate limits.")
 
 def main():
     today = datetime.date.today().isoformat()
