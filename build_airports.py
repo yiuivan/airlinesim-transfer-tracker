@@ -21,6 +21,8 @@ def main():
             params={"page": page, "pageSize": page_size},
             timeout=30,
         )
+        if not resp.ok:
+            print(f"API Error {resp.status_code}: {resp.text}")
         resp.raise_for_status()
         payload = resp.json()
 
