@@ -4,6 +4,7 @@ import json
 import datetime
 import requests
 from google import genai
+from google.genai import types
 
 AS_API_KEY = os.environ["AIRLINESIM_TOKEN"].strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
@@ -183,53 +184,39 @@ def main():
     with open(f"data/{today}_all_routes_summary.json", "w", encoding="utf-8") as f:
         json.dump(market_report_input, f, indent=2)
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    prompt = f"""
-You are an AirlineSim revenue management and hub-and-spoke network analyst.
-Analyze today's ({today}) ONEWAY ORS distribution system results for my airline ({MY_AIRLINE_CODE}, ID {MY_ENTERPRISE_ID}) developing transfer traffic via HKG.
-
-Each directional O&D pair contains:
-- `top50Market`: Top 50 bookable itineraries sorted by AirlineSim's `neutral` ORS preference order.
-- `myAirlineOptions`: All bookable itineraries plated by my airline on this O&D pair.
-
-For each city pair:
-1. Compare my airline's HKG itineraries against the top competing hubs (e.g., SIN, KUL, CGK, DOH, DXB, DEL) on fare (`fareAS`), total journey time (`hours`), layover duration (`layoverMin`), equipment, and ORS rank.
-2. Identify whether my itineraries appear in `top50Market` and what is holding back rank or load factor (e.g., price index too high, long bank layover, or competitor nonstops).
-3. Recommend specific price-index adjustments or wave-bank timing tweaks to capture higher transfer share at HKG without sacrificing yield.
-
-Market Data:
-{json.dumps(market_report_input, indent=2)}
-"""
+    client = genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options=types.HttpOptions(
+            timeout=60_000,  # 60s hard timeout per request (in milliseconds)
+            retry_options=types.HttpRetryOptions(attempts=1),  # Disable slow internal SDK retries
+        ),
+    )
 
     candidate_models = [
-        "gemini-3.8-flash",
-        "gemini-3.5-flash",
-        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
     ]
 
     report_text = None
     used_model = None
 
     for model_name in candidate_models:
-        for attempt in range(1, 4):
-            try:
-                print(f"Generating report with {model_name} (attempt {attempt}/3)...")
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                )
-                report_text = response.text
-                used_model = model_name
-                break
-            except Exception as e:
-                print(f"{model_name} failed on attempt {attempt}: {e}")
-                time.sleep(10 * attempt)
-        if report_text:
+        try:
+            print(f"Generating report with {model_name}...", flush=True)
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+            )
+            report_text = response.text
+            used_model = model_name
             break
+        except Exception as e:
+            print(f"{model_name} failed: {e}", flush=True)
+            time.sleep(3)
 
     if not report_text:
-        raise RuntimeError("All fallback Gemini models were unavailable after retries.")
-
+        raise RuntimeError("All candidate Gemini models failed.")
+        
     report_path = f"reports/{today}_hkg_report.md"
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(f"# HKG Transfer Pricing & ORS Report ({today})\n")
