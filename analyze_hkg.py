@@ -8,8 +8,8 @@ from google import genai
 AS_API_KEY = os.environ["AIRLINESIM_TOKEN"].strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 
-MY_AIRLINE_CODE = "AAH"      # <-- Replace with your airline's IATA/ICAO code
-MY_ENTERPRISE_ID = 9999      # <-- Replace with your numeric enterprise ID in Paine
+MY_AIRLINE_CODE = "FA"      # <-- Replace with your airline's IATA/ICAO code
+MY_ENTERPRISE_ID = 3313      # <-- Replace with your numeric enterprise ID in Paine
 
 BASE_URL = "https://paine.airlinesim.aero/api/v2/distribution-system/trips"
 AIRPORTS_FILE = "airports.json"
@@ -22,6 +22,12 @@ HEADERS = {
 ROUTES = [
     {"origin": "SYD", "destination": "LHR", "serviceClass": "Y"},
     {"origin": "LHR", "destination": "SYD", "serviceClass": "Y"},
+    {"origin": "MEL", "destination": "LHR", "serviceClass": "Y"},
+    {"origin": "LHR", "destination": "MEL", "serviceClass": "Y"},
+    {"origin": "BNE", "destination": "LHR", "serviceClass": "Y"},
+    {"origin": "LHR", "destination": "BNE", "serviceClass": "Y"},
+    {"origin": "TPE", "destination": "LHR", "serviceClass": "Y"},
+    {"origin": "LHR", "destination": "TPE", "serviceClass": "Y"},
 ]
 
 def load_airports():
