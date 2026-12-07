@@ -27,11 +27,10 @@ DEFAULT_MY_CARRIER_ID = 3313  # Aurora Air HK (FA)
 # -----------------------------------------------------------------------------
 # Data Loading & Rate-Limited API Client
 # -----------------------------------------------------------------------------
-@st.cache_data
+@st.cache_resource
 def load_airports(filepath: str = "airports.json") -> Tuple[Dict[str, Any], Dict[int, str]]:
-    """Load airports.json from repo root and build IATA <-> ID lookup maps."""
+    """Load airports.json once into memory without re-serializing on every rerun."""
     if not os.path.exists(filepath):
-        st.error(f"`{filepath}` not found in the repository root.")
         return {}, {}
 
     with open(filepath, "r", encoding="utf-8") as f:
@@ -45,21 +44,20 @@ def load_airports(filepath: str = "airports.json") -> Tuple[Dict[str, Any], Dict
     return iata_map, id_to_iata
 
 
-def get_api_headers() -> Dict[str, str]:
-    """Retrieve AIRLINESIM_TOKEN from Streamlit secrets and attach as X-Api-Key."""
+def get_api_key() -> str:
+    """Retrieve AIRLINESIM_TOKEN from Streamlit secrets."""
     try:
         token = st.secrets["AIRLINESIM_TOKEN"]
+        if not token or not str(token).strip():
+            raise ValueError("Empty token")
+        return str(token).strip()
     except Exception:
         st.error(
-            "Missing `AIRLINESIM_TOKEN` in Streamlit Secrets. "
-            "Add `AIRLINESIM_TOKEN = \"your_token\"` in App Settings → Secrets."
+            "Missing or empty `AIRLINESIM_TOKEN` in Streamlit Secrets. "
+            "Open **App Settings → Secrets** and add:\n\n"
+            '```toml\nAIRLINESIM_TOKEN = "your_token_here"\n```'
         )
         st.stop()
-
-    return {
-        "X-Api-Key": str(token).strip(),
-        "Accept": "application/json",
-    }
 
 
 def enforce_rate_limit(status_placeholder) -> None:
@@ -71,7 +69,6 @@ def enforce_rate_limit(status_placeholder) -> None:
         st.session_state["api_call_timestamps"] = []
 
     now = time.time()
-    # Prune timestamps older than the 60s window
     st.session_state["api_call_timestamps"] = [
         ts for ts in st.session_state["api_call_timestamps"]
         if now - ts < RATE_LIMIT_WINDOW_SEC
@@ -79,10 +76,12 @@ def enforce_rate_limit(status_placeholder) -> None:
 
     if len(st.session_state["api_call_timestamps"]) >= RATE_LIMIT_MAX_CALLS:
         oldest_ts = min(st.session_state["api_call_timestamps"])
-        wait_seconds = (oldest_ts + RATE_LIMIT_WINDOW_SEC) - now + 0.25  # 250ms safety buffer
+        wait_seconds = (oldest_ts + RATE_LIMIT_WINDOW_SEC) - now + 0.3
 
         if wait_seconds > 0:
-            progress_bar = status_placeholder.progress(0, text="Rate limit reached (5/min). Cooling down...")
+            progress_bar = status_placeholder.progress(
+                0.0, text=f"⏳ Rate limit reached (5/min). Waiting {wait_seconds:.1f}s..."
+            )
             start_wait = time.time()
             while True:
                 elapsed = time.time() - start_wait
@@ -97,23 +96,29 @@ def enforce_rate_limit(status_placeholder) -> None:
                 time.sleep(min(0.25, remaining))
             progress_bar.empty()
 
-        # Re-prune after waiting
         now = time.time()
         st.session_state["api_call_timestamps"] = [
             ts for ts in st.session_state["api_call_timestamps"]
             if now - ts < RATE_LIMIT_WINDOW_SEC
         ]
 
-    # Record the new call timestamp right before firing
     st.session_state["api_call_timestamps"].append(time.time())
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _cached_http_get(url: str, params_tuple: Tuple[Tuple[str, Any], ...], token_hash: str) -> Dict[str, Any]:
-    """Cached raw HTTP GET call so identical queries don't consume API quota."""
-    headers = get_api_headers()
+def _cached_http_get(url: str, params_tuple: Tuple[Tuple[str, Any], ...], _api_key: str) -> Dict[str, Any]:
+    """
+    Cached HTTP GET call. Leading underscore on `_api_key` tells Streamlit
+    not to hash the secret string while keeping it out of logs.
+    """
+    headers = {
+        "X-Api-Key": _api_key,
+        "Accept": "application/json",
+        "User-Agent": "AuroraAirHK-TransferAnalyzer/1.0",
+    }
     params = dict(params_tuple)
-    resp = requests.get(url, headers=headers, params=params, timeout=30)
+    # (5s connect timeout, 15s read timeout) prevents infinite hangs
+    resp = requests.get(url, headers=headers, params=params, timeout=(5, 15))
     resp.raise_for_status()
     return resp.json()
 
@@ -128,12 +133,10 @@ def fetch_trips_page(
     capacity: int,
     page: int,
     page_size: int,
+    api_key: str,
     status_placeholder,
 ) -> Dict[str, Any]:
-    """
-    Wrapper that checks cache first; if cache miss, enforces the 5/min rate limit
-    before calling the AirlineSim API.
-    """
+    """Checks local session cache first; on cache miss, enforces 5/min limit before GET."""
     params = {
         "originId": origin_id,
         "destinationId": destination_id,
@@ -147,24 +150,21 @@ def fetch_trips_page(
         "pageSize": page_size,
     }
     params_tuple = tuple(sorted(params.items()))
-    token_fingerprint = str(hash(st.secrets.get("AIRLINESIM_TOKEN", "")))
 
     if "fetched_cache_keys" not in st.session_state:
         st.session_state["fetched_cache_keys"] = set()
 
-    cache_key = (API_BASE_URL, params_tuple, token_fingerprint)
-    if cache_key not in st.session_state["fetched_cache_keys"]:
+    if params_tuple not in st.session_state["fetched_cache_keys"]:
         enforce_rate_limit(status_placeholder)
-        st.session_state["fetched_cache_keys"].add(cache_key)
+        st.session_state["fetched_cache_keys"].add(params_tuple)
 
-    return _cached_http_get(API_BASE_URL, params_tuple, token_fingerprint)
+    return _cached_http_get(API_BASE_URL, params_tuple, api_key)
 
 
 # -----------------------------------------------------------------------------
 # Response Parsing & Sideloaded Resource Resolution
 # -----------------------------------------------------------------------------
 def parse_included_resources(included_list: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """Flatten the `included` array into lookup dictionaries by resource template."""
     lookup: Dict[str, Dict[str, Any]] = {
         "enterprises": {},
         "airports": {},
@@ -209,7 +209,6 @@ def parse_trips_response(
     id_to_iata: Dict[int, str],
     my_carrier_id: int,
 ) -> List[Dict[str, Any]]:
-    """Transform raw AirlineSim trip JSON objects into flat analytical records."""
     included = parse_included_resources(raw_json.get("included", []))
     enterprises = included["enterprises"]
     airports = included["airports"]
@@ -355,10 +354,6 @@ def parse_trips_response(
 
 
 def parse_sector_inputs(raw_text: str, iata_map: Dict[str, Any]) -> Tuple[List[Tuple[str, str, int, int]], List[str]]:
-    """
-    Parse user-entered O&D pairs (e.g., 'SYD-LHR, HKG-TPE' or newline-separated)
-    and validate against airports.json.
-    """
     tokens = [t.strip().upper() for t in re.split(r"[\s,;]+", raw_text) if t.strip()]
     valid_sectors: List[Tuple[str, str, int, int]] = []
     errors: List[str] = []
@@ -395,10 +390,15 @@ def parse_sector_inputs(raw_text: str, iata_map: Dict[str, Any]) -> Tuple[List[T
 # Main Streamlit Application UI
 # -----------------------------------------------------------------------------
 def main():
-    iata_map, id_to_iata = load_airports("airports.json")
-
     st.title("✈️ AirlineSim Transfer & Connection Analyzer")
     st.caption("Paine Server • Batch O&D Transfer Benchmarking with 5-Query/Min Rate Protection")
+
+    iata_map, id_to_iata = load_airports("airports.json")
+    if not iata_map:
+        st.error("`airports.json` was not found or is empty in the repository root.")
+        st.stop()
+
+    api_key = get_api_key()
 
     # -------------------------------------------------------------------------
     # Sidebar: Query Parameters & Airline Settings
@@ -411,7 +411,7 @@ def main():
             min_value=1,
             value=DEFAULT_MY_CARRIER_ID,
             step=1,
-            help="Enterprise ID used to highlight your own online/interline connections (default: 3313 = Aurora Air HK).",
+            help="Enterprise ID used to highlight your own online/interline connections (default: 3313).",
         )
 
         st.subheader("Routing & Transfer Rules")
@@ -419,19 +419,16 @@ def main():
             "maxStops",
             options=[0, 1, 2, 3],
             index=1,
-            help="Maximum number of intermediate stops allowed (0 = direct only, 1 = up to 1 transfer).",
         )
 
         use_ground_network = st.toggle(
             "useGroundNetwork",
             value=True,
-            help="Allow ground transfers between co-located/nearby airports.",
         )
 
         match_inbound_carrier = st.toggle(
             "matchInboundCarrier",
             value=False,
-            help="Restrict onward segments to match the inbound marketing/operating carrier.",
         )
 
         min_capacity = st.number_input(
@@ -440,7 +437,6 @@ def main():
             max_value=500,
             value=0,
             step=1,
-            help="Set to 0 to include sold-out flights (useful for full schedule & connection analysis).",
         )
 
         st.subheader("Pagination & Quota")
@@ -453,7 +449,6 @@ def main():
             help="Each extra page counts as an additional API request toward the 5/min limit.",
         )
 
-        # Live Rate-Limit Gauge
         st.divider()
         st.subheader("🛡️ Rate-Limit Monitor")
         now = time.time()
@@ -478,7 +473,7 @@ def main():
     with col_input:
         sector_text = st.text_area(
             "Enter O&D Sectors (comma, space, or newline separated)",
-            value="HKG-TPE, SYD-LHR",
+            value="HKG-TPE",
             height=90,
             placeholder="e.g. SYD-LHR, HKG-TPE, NRT-CDG",
         )
@@ -506,16 +501,14 @@ def main():
     est_batches = (total_planned_queries - 1) // RATE_LIMIT_MAX_CALLS if total_planned_queries > 0 else 0
     est_wait_sec = est_batches * 60
 
-    info_cols = st.columns([2, 1])
-    with info_cols[0]:
-        if total_planned_queries > 0:
-            eta_note = f" (~{est_wait_sec}s cooldown if uncached)" if est_wait_sec > 0 else " (fits in 1 burst)"
-            st.info(
-                f"**Planned Workload:** {len(valid_sectors)} sector(s) × {len(selected_classes)} class(es) "
-                f"× {max_pages} page(s) = **{total_planned_queries} API query(ies)**{eta_note}."
-            )
-        else:
-            st.warning("Enter at least one valid sector and select at least one service class.")
+    if total_planned_queries > 0:
+        eta_note = f" (~{est_wait_sec}s cooldown if uncached)" if est_wait_sec > 0 else " (fits in 1 burst)"
+        st.info(
+            f"**Planned Workload:** {len(valid_sectors)} sector(s) × {len(selected_classes)} class(es) "
+            f"× {max_pages} page(s) = **{total_planned_queries} API query(ies)**{eta_note}."
+        )
+    else:
+        st.warning("Enter at least one valid sector and select at least one service class.")
 
     run_clicked = st.button(
         "🚀 Run Transfer Analysis",
@@ -525,13 +518,13 @@ def main():
     )
 
     # -------------------------------------------------------------------------
-    # Execution Loop with Rate-Limit Guard
+    # Execution Loop with Live Progress & Timeout Protection
     # -------------------------------------------------------------------------
     if run_clicked and total_planned_queries > 0:
         all_rows: List[Dict[str, Any]] = []
         pagination_meta: List[Dict[str, Any]] = []
         status_box = st.empty()
-        overall_progress = st.progress(0, text="Starting batch lookup...")
+        overall_progress = st.progress(0.0, text="Initializing API requests...")
 
         query_index = 0
         for orig, dest, orig_id, dest_id in valid_sectors:
@@ -541,7 +534,7 @@ def main():
                     query_index += 1
                     overall_progress.progress(
                         (query_index - 1) / total_planned_queries,
-                        text=f"Fetching {sector_label} [{svc_class}] (Page {page_num + 1}/{max_pages}) — Query {query_index}/{total_planned_queries}...",
+                        text=f"Requesting {sector_label} [{svc_class}] (Page {page_num + 1}/{max_pages}) — Query {query_index}/{total_planned_queries}...",
                     )
 
                     try:
@@ -555,10 +548,15 @@ def main():
                             capacity=int(min_capacity),
                             page=page_num,
                             page_size=int(page_size),
+                            api_key=api_key,
                             status_placeholder=status_box,
                         )
+                    except requests.Timeout:
+                        st.error(f"Request timed out (>15s) for {sector_label} [{svc_class}]. AirlineSim server may be busy.")
+                        break
                     except requests.HTTPError as http_err:
-                        st.error(f"HTTP Error on {sector_label} [{svc_class}]: {http_err}")
+                        status_code = http_err.response.status_code if http_err.response is not None else "Unknown"
+                        st.error(f"HTTP {status_code} on {sector_label} [{svc_class}]: {http_err}")
                         break
                     except Exception as exc:
                         st.error(f"Request failed on {sector_label} [{svc_class}]: {exc}")
@@ -764,7 +762,10 @@ def main():
                 options=["Duration (min)", "Price (AS$)", "Transfer (min)", "Departure (UTC)", "Seats Avail"],
                 index=0,
             )
-            sorted_df = filtered.sort_values(by=["Sector", "Class", sort_by], ascending=[True, True, sort_by != "Seats Avail"])
+            sorted_df = filtered.sort_values(
+                by=["Sector", "Class", sort_by],
+                ascending=[True, True, sort_by != "Seats Avail"],
+            )
 
             table_cols = [
                 "Sector",
@@ -794,10 +795,6 @@ def main():
 
         with tab_meta:
             st.subheader("API Pagination & Coverage Check")
-            st.caption(
-                "AirlineSim returns results ordered by departure/relevance up to `pageSize`. "
-                "If `Total Available` exceeds `Returned`, increase `Max Pages per Query` in the sidebar."
-            )
             if not pag_df.empty:
                 st.dataframe(pag_df, use_container_width=True, hide_index=True)
 
