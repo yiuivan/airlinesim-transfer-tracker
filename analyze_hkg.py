@@ -3,11 +3,8 @@ import time
 import json
 import datetime
 import requests
-from google import genai
-from google.genai import types
 
 AS_API_KEY = os.environ["AIRLINESIM_TOKEN"].strip()
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 
 MY_AIRLINE_CODE = "FA"      # Your airline's IATA/ICAO code
 MY_ENTERPRISE_ID = 3313     # Your numeric enterprise ID in Paine
@@ -142,6 +139,59 @@ def fetch_trips(origin_id, dest_id, service_class, plating_carrier_id=None, max_
     raise RuntimeError(f"Exceeded {max_retries} retries due to 429 rate limits.")
 
 
+def format_trip_row(t, rank_override=None):
+    leg = t["legs"][0]
+    rank_label = rank_override if rank_override else f"#{t['rank']}"
+    tag = " **[MY AIRLINE]**" if t["myAirline"] else (" *(via HKG)*" if t["viaHKG"] else "")
+    return (
+        f"| {rank_label} | {leg['carrier']}{tag} | {leg['routing']} | {leg['flights']} | "
+        f"{leg['aircraft']} | {leg['hours']}h | {leg['layoverMin']}m | "
+        f"{leg['fareAS']:.2f} ({leg['fareCode']}) | {t['tripAvail']} |"
+    )
+
+
+def build_markdown_digest(today, market_data):
+    lines = [
+        f"# AirlineSim HKG Transfer Digest — {today}",
+        f"**Airline:** `{MY_AIRLINE_CODE}` (ID `{MY_ENTERPRISE_ID}`) | **World:** Paine | **Search:** ONEWAY `neutral` ORS order",
+        "",
+    ]
+
+    for label, bundle in market_data.items():
+        top50 = bundle["top50Market"]
+        mine = bundle["myAirlineOptions"]
+        lines.append(f"## {label} (Total Bookable Market Options: {top50['totalMarketOptions']})")
+        lines.append("")
+        lines.append("### Top 15 ORS Market Benchmark")
+        lines.append("| ORS Rank | Carrier | Routing | Flights | Equip | Total Time | Layover | Fare (AS$) | Avail |")
+        lines.append("|---|---|---|---|---|---|---|---|---|")
+        for t in top50["trips"][:15]:
+            lines.append(format_trip_row(t))
+
+        lines.append("")
+        lines.append(f"### {MY_AIRLINE_CODE} Plated Itineraries (All Bookable Options)")
+        if not mine["trips"]:
+            lines.append(f"*No bookable {MY_AIRLINE_CODE} itineraries found on {label}.*")
+        else:
+            lines.append("| Market Rank | Carrier | Routing | Flights | Equip | Total Time | Layover | Fare (AS$) | Avail |")
+            lines.append("|---|---|---|---|---|---|---|---|---|")
+            # Match against top50 rank if present
+            top50_lookup = {
+                (t["legs"][0]["flights"], t["legs"][0]["fareAS"]): t["rank"]
+                for t in top50["trips"]
+            }
+            for idx, t in enumerate(mine["trips"], start=1):
+                key = (t["legs"][0]["flights"], t["legs"][0]["fareAS"])
+                m_rank = f"#{top50_lookup[key]}" if key in top50_lookup else f">50 (#{idx} own)"
+                lines.append(format_trip_row(t, rank_override=m_rank))
+
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
 def main():
     today = datetime.date.today().isoformat()
     os.makedirs("data", exist_ok=True)
@@ -167,7 +217,7 @@ def main():
         parsed_market = parse_trips(raw_market)
         time.sleep(13)
 
-        # 2. Only run dedicated carrier query if your airline didn't appear in Top 50
+        # 2. Dedicated carrier query if not already captured in Top 50
         already_in_top50 = any(t["myAirline"] for t in parsed_market["trips"])
         if already_in_top50:
             parsed_mine = {
@@ -184,67 +234,18 @@ def main():
             "myAirlineOptions": parsed_mine,
         }
 
-    # Save combined input snapshot first so data is preserved regardless of LLM status
-    with open(f"data/{today}_all_routes_summary.json", "w", encoding="utf-8") as f:
+    # Save full JSON snapshot
+    json_path = f"data/{today}_all_routes_summary.json"
+    with open(json_path, "w", encoding="utf-8") as f:
         json.dump(market_report_input, f, indent=2)
 
-    prompt = f"""
-You are an AirlineSim revenue management and hub-and-spoke network analyst.
-Analyze today's ({today}) ONEWAY ORS distribution system results for my airline ({MY_AIRLINE_CODE}, ID {MY_ENTERPRISE_ID}) developing transfer traffic via HKG.
+    # Save clean Markdown digest for pasting into Gemini
+    digest_path = f"reports/{today}_hkg_digest.md"
+    digest_md = build_markdown_digest(today, market_report_input)
+    with open(digest_path, "w", encoding="utf-8") as f:
+        f.write(digest_md)
 
-Each directional O&D pair contains:
-- `top50Market`: Top 50 bookable itineraries sorted by AirlineSim's `neutral` ORS preference order.
-- `myAirlineOptions`: All bookable itineraries plated by my airline on this O&D pair.
-
-For each city pair:
-1. Compare my airline's HKG itineraries against the top competing hubs (e.g., SIN, KUL, CGK, DOH, DXB, DEL) on fare (`fareAS`), total journey time (`hours`), layover duration (`layoverMin`), equipment, and ORS rank.
-2. Identify whether my itineraries appear in `top50Market` and what is holding back rank or load factor (e.g., price index too high, long bank layover, or competitor nonstops).
-3. Recommend specific price-index adjustments or wave-bank timing tweaks to capture higher transfer share at HKG without sacrificing yield.
-
-Market Data:
-{json.dumps(market_report_input, indent=2)}
-"""
-
-    client = genai.Client(
-        api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(
-            timeout=60_000,
-            retry_options=types.HttpRetryOptions(attempts=1),
-        ),
-    )
-
-    candidate_models = [
-        "gemini-4-hydrogen",
-        "gemini-3.5-flash-lite",
-    ]
-
-    report_text = None
-    used_model = None
-
-    for model_name in candidate_models:
-        try:
-            print(f"Generating report with {model_name}...", flush=True)
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-            )
-            report_text = response.text
-            used_model = model_name
-            break
-        except Exception as e:
-            print(f"{model_name} failed: {e}", flush=True)
-            time.sleep(3)
-
-    if not report_text:
-        raise RuntimeError("All candidate Gemini models failed.")
-
-    report_path = f"reports/{today}_hkg_report.md"
-    with open(report_path, "w", encoding="utf-8") as f:
-        f.write(f"# HKG Transfer Pricing & ORS Report ({today})\n")
-        f.write(f"*Generated by `{used_model}`*\n\n")
-        f.write(report_text)
-
-    print(f"Saved {report_path}", flush=True)
+    print(f"Saved {json_path} and {digest_path}", flush=True)
 
 
 if __name__ == "__main__":
