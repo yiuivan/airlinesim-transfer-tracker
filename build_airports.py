@@ -2,17 +2,17 @@ import os
 import json
 import requests
 
-AS_API_TOKEN = os.environ["AIRLINESIM_TOKEN"]
+AS_API_KEY = os.environ["AIRLINESIM_TOKEN"].strip()
 BASE_URL = "https://paine.airlinesim.aero/api/v2/airports"
 HEADERS = {
     "accept": "application/json",
-    "Authorization": f"Bearer {AS_API_TOKEN}",
+    "X-Api-Key": AS_API_KEY,
 }
 
 def main():
     iata_to_id = {}
     page = 0
-    page_size = 500
+    page_size = 1000  # Max allowed by /api/v2/airports
 
     while True:
         resp = requests.get(
@@ -36,6 +36,8 @@ def main():
                     "id": ap_id,
                     "name": ap.get("shortName", ""),
                     "countryId": ap.get("country", {}).get("id"),
+                    "minTransferMin": (ap.get("minimumTransferTime") or {}).get("value"),
+                    "paxLevel": ap.get("passengerTrafficLevel"),
                 }
 
         pagination = payload.get("pagination", {})
