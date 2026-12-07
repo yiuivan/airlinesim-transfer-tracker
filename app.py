@@ -1,14 +1,15 @@
 """
 Aurora Air HK — Distribution System & ORS Route Competitiveness Analyzer
 Features:
-1. Automatic AIRLINESIM_TOKEN authentication (no UI key prompt)
-2. Exact GET /api/v2/distribution-system/trips query format:
+1. Strict Sliding-Window Rate Limiter (Max 5 API requests per 60 seconds + live countdown)
+2. Automatic AIRLINESIM_TOKEN authentication (no UI key prompt)
+3. Exact GET /api/v2/distribution-system/trips query format:
    originId, destinationId, serviceClass, searchType=ONEWAY, capacity=0,
-   maxStops, useGroundNetwork, matchInboundCarrier=false, page, pageSize
-3. Sidebar controls: Enterprise ID, Airline IATA Code (e.g. FA), maxStops (0/1/2), useGroundNetwork toggle
-4. One-by-one route queue with per-route opt-out cabin toggles (Y, C, F)
-5. Time-bucketed availability (0-24h, 24-48h, 48-72h), Time-Weighted Avail, Booking Velocity & Spill Risk
-6. Per-route Executive Summary Dashboard + full Markdown Report generator
+   maxStops, useGroundNetwork, matchInboundCarrier=false, page=0, pageSize=100
+4. Sidebar controls: Enterprise ID, Airline IATA Code (e.g. FA), maxStops (0/1/2), useGroundNetwork toggle
+5. One-by-one route queue with per-route opt-out cabin toggles (Y, C, F)
+6. Time-bucketed availability (0-24h, 24-48h, 48-72h), Time-Weighted Avail, Booking Velocity & Spill Risk
+7. Per-route Executive Summary Dashboard + full Markdown Report generator
 """
 
 import os
@@ -26,11 +27,39 @@ import streamlit as st
 
 # --- CONSTANTS ---
 DEFAULT_API_BASE = "https://paine.airlinesim.aero"
+MAX_REQUESTS_PER_MINUTE = 5
+RATE_WINDOW_SECONDS = 61.0  # 60s window + 1s safety buffer
+
 ALL_CLASSES = ["Economy (Y)", "Business (C)", "First (F)"]
 CLASS_CODE_MAP = {
     "Economy (Y)": "Y",
     "Business (C)": "C",
     "First (F)": "F",
+}
+
+# Pre-seeded common AirlineSim airport IDs to avoid burning API quota on airport search
+KNOWN_AIRPORT_IDS: Dict[str, Dict[str, Any]] = {
+    "HKG": {"id": 649, "iataCode": "HKG", "longName": "Hong Kong International"},
+    "TPE": {"id": 2919, "iataCode": "TPE", "longName": "Taipei Taiwan Taoyuan International"},
+    "PEK": {"id": 598, "iataCode": "PEK", "longName": "Beijing Capital"},
+    "PVG": {"id": 605, "iataCode": "PVG", "longName": "Shanghai Pu Dong"},
+    "SHA": {"id": 604, "iataCode": "SHA", "longName": "Shanghai Hongqiao"},
+    "CAN": {"id": 553, "iataCode": "CAN", "longName": "Guangzhou Baiyun"},
+    "HGH": {"id": 558, "iataCode": "HGH", "longName": "Hangzhou Xiaoshan"},
+    "CSX": {"id": 564, "iataCode": "CSX", "longName": "Changsha Huanghua"},
+    "KMG": {"id": 577, "iataCode": "KMG", "longName": "Kunming Changshui"},
+    "NKG": {"id": 593, "iataCode": "NKG", "longName": "Nanjing Lukou"},
+    "NGB": {"id": 597, "iataCode": "NGB", "longName": "Ningbo Lishe"},
+    "TAO": {"id": 600, "iataCode": "TAO", "longName": "Qingdao Jiaodong"},
+    "SYX": {"id": 603, "iataCode": "SYX", "longName": "Sanya Phoenix"},
+    "URC": {"id": 619, "iataCode": "URC", "longName": "Urumqi Tianshan"},
+    "WNZ": {"id": 623, "iataCode": "WNZ", "longName": "Wenzhou Longwan"},
+    "WUH": {"id": 624, "iataCode": "WUH", "longName": "Wuhan Tianhe"},
+    "XIY": {"id": 626, "iataCode": "XIY", "longName": "Xi An Xianyang"},
+    "XMN": {"id": 628, "iataCode": "XMN", "longName": "Xiamen Gaoqi"},
+    "CGO": {"id": 646, "iataCode": "CGO", "longName": "Zhengzhou Xinzheng"},
+    "FOC": {"id": 549, "iataCode": "FOC", "longName": "Fuzhou Changle"},
+    "HAK": {"id": 556, "iataCode": "HAK", "longName": "Haikou Meilan"},
 }
 
 # --- PAGE CONFIG ---
@@ -53,9 +82,46 @@ def get_airlinesim_token() -> str:
     return os.environ.get("AIRLINESIM_TOKEN", "").strip()
 
 
+# --- SLIDING-WINDOW RATE LIMITER (5 REQUESTS / 60 SECONDS) ---
+def wait_for_rate_limit_slot(
+    label: str = "API request",
+    status_placeholder: Optional[Any] = None,
+) -> None:
+    """
+    Ensures no more than 5 API calls occur within any rolling 61-second window.
+    Displays a live countdown timer if a pause is needed.
+    """
+    if "api_call_timestamps" not in st.session_state:
+        st.session_state.api_call_timestamps = []
+
+    now = time.monotonic()
+    # Keep only timestamps within the rolling 61-second window
+    st.session_state.api_call_timestamps = [
+        ts for ts in st.session_state.api_call_timestamps if (now - ts) < RATE_WINDOW_SECONDS
+    ]
+
+    if len(st.session_state.api_call_timestamps) >= MAX_REQUESTS_PER_MINUTE:
+        oldest_ts = min(st.session_state.api_call_timestamps)
+        wait_sec = RATE_WINDOW_SECONDS - (now - oldest_ts)
+        if wait_sec > 0:
+            rem = int(wait_sec) + 1
+            for s in range(rem, 0, -1):
+                msg = (
+                    f"⏳ Rate limit protection (max 5 req/min): waiting **{s}s** "
+                    f"before `{label}`..."
+                )
+                if status_placeholder is not None:
+                    status_placeholder.warning(msg)
+                time.sleep(1.0)
+            if status_placeholder is not None:
+                status_placeholder.empty()
+
+    # Record timestamp right before issuing the request
+    st.session_state.api_call_timestamps.append(time.monotonic())
+
+
 # --- QUANTITY & MONEY PARSERS (OPENAPI v3 SPEC) ---
 def parse_money_as(val: Any) -> Optional[float]:
-    """Converts AirlineSim Money objects ({'millesimal': 1234500}) or numbers into AS$."""
     if val is None:
         return None
     if isinstance(val, dict):
@@ -71,7 +137,6 @@ def parse_money_as(val: Any) -> Optional[float]:
 
 
 def parse_duration_min(val: Any) -> Optional[float]:
-    """Converts AirlineSim Time quantity ({'value': 45, 'unit': 'min'}) or ISO duration to minutes."""
     if val is None:
         return None
     if isinstance(val, dict):
@@ -112,40 +177,76 @@ def parse_iso_utc(dt_str: Optional[str]) -> Optional[datetime]:
         return None
 
 
-# --- API CLIENT ---
-def api_get_with_retry(
-    url: str, token: str, params: Optional[Dict[str, Any]] = None
+# --- RATE-LIMITED API CLIENT ---
+def api_get_rate_limited(
+    url: str,
+    token: str,
+    params: Optional[Dict[str, Any]] = None,
+    label: str = "API request",
+    status_placeholder: Optional[Any] = None,
 ) -> Dict[str, Any]:
     headers = {
         "X-Api-Key": token,
         "Accept": "application/json",
     }
+    wait_for_rate_limit_slot(label=label, status_placeholder=status_placeholder)
     resp = requests.get(url, headers=headers, params=params, timeout=25)
+
     if resp.status_code == 429:
-        retry_after = int(resp.headers.get("Retry-After", "2"))
-        time.sleep(min(max(retry_after, 1), 6))
+        retry_after = int(resp.headers.get("Retry-After", "60"))
+        wait_s = min(max(retry_after, 5), 65)
+        for s in range(wait_s, 0, -1):
+            if status_placeholder is not None:
+                status_placeholder.warning(
+                    f"🛑 Server returned `429 Too Many Requests`. Cooling down **{s}s**..."
+                )
+            time.sleep(1.0)
+        if status_placeholder is not None:
+            status_placeholder.empty()
+        st.session_state.api_call_timestamps.append(time.monotonic())
         resp = requests.get(url, headers=headers, params=params, timeout=25)
+
     resp.raise_for_status()
     return resp.json()
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
 def resolve_airport_by_iata(
-    base_url: str, token: str, iata_code: str
+    base_url: str,
+    token: str,
+    iata_code: str,
+    status_placeholder: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Resolves a 3-letter IATA code into its AirlineSim Airport object (id, coordinates, timeZoneOffset)."""
+    """Resolves a 3-letter IATA code using session cache + pre-seeded map before calling API."""
     code = iata_code.strip().upper()
+    if "airport_cache" not in st.session_state:
+        st.session_state.airport_cache = dict(KNOWN_AIRPORT_IDS)
+
+    if code in st.session_state.airport_cache:
+        return st.session_state.airport_cache[code]
+
     url = f"{base_url.rstrip('/')}/api/v2/airports/search"
-    payload = api_get_with_retry(url, token, params={"phrase": code})
+    payload = api_get_rate_limited(
+        url,
+        token,
+        params={"phrase": code},
+        label=f"Airport lookup ({code})",
+        status_placeholder=status_placeholder,
+    )
     items = payload.get("data", []) if isinstance(payload, dict) else payload
 
+    matched = None
     for ap in items:
         if str(ap.get("iataCode", "")).upper() == code:
-            return ap
-    return items[0] if items else None
+            matched = ap
+            break
+    if not matched and items:
+        matched = items[0]
+
+    if matched:
+        st.session_state.airport_cache[code] = matched
+    return matched
 
 
-@st.cache_data(ttl=180, show_spinner=False)
 def query_route_trips_by_class(
     base_url: str,
     token: str,
@@ -154,15 +255,18 @@ def query_route_trips_by_class(
     service_classes: Tuple[str, ...],
     max_stops: int,
     use_ground_network: bool,
-    page_size: int = 50,
+    page_size: int = 100,
+    status_placeholder: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
-    Resolves airport IDs and executes GET /api/v2/distribution-system/trips for each selected serviceClass
-    matching the exact API URL format:
-    ?originId=...&destinationId=...&serviceClass=...&searchType=ONEWAY&capacity=0&maxStops=...&useGroundNetwork=...&matchInboundCarrier=false&page=0&pageSize=...
+    Checks session cache first; otherwise executes 1 rate-limited GET per selected serviceClass:
+    ?originId=...&destinationId=...&serviceClass=...&searchType=ONEWAY&capacity=0&maxStops=...&useGroundNetwork=...&matchInboundCarrier=false&page=0&pageSize=100
     """
-    orig_ap = resolve_airport_by_iata(base_url, token, origin_iata)
-    dest_ap = resolve_airport_by_iata(base_url, token, dest_iata)
+    if "trips_cache" not in st.session_state:
+        st.session_state.trips_cache = {}
+
+    orig_ap = resolve_airport_by_iata(base_url, token, origin_iata, status_placeholder)
+    dest_ap = resolve_airport_by_iata(base_url, token, dest_iata, status_placeholder)
 
     if not orig_ap:
         raise ValueError(f"Could not resolve origin IATA code '{origin_iata}'.")
@@ -180,50 +284,56 @@ def query_route_trips_by_class(
     included_flights: Dict[str, Dict[str, Any]] = {}
 
     for svc_class in service_classes:
-        class_trips: List[Dict[str, Any]] = []
-        page = 0
-        total_pages = 1
+        cache_key = (
+            origin_id,
+            dest_id,
+            svc_class,
+            int(max_stops),
+            bool(use_ground_network),
+            int(page_size),
+        )
 
-        while page < total_pages:
-            q_params = {
-                "originId": origin_id,
-                "destinationId": dest_id,
-                "serviceClass": svc_class,
-                "searchType": "ONEWAY",
-                "capacity": 0,
-                "maxStops": int(max_stops),
-                "useGroundNetwork": str(bool(use_ground_network)).lower(),
-                "matchInboundCarrier": "false",
-                "page": page,
-                "pageSize": int(page_size),
-            }
-            if page == 0:
-                request_urls.append(f"{endpoint_url}?{urlencode(q_params)}")
+        q_params = {
+            "originId": origin_id,
+            "destinationId": dest_id,
+            "serviceClass": svc_class,
+            "searchType": "ONEWAY",
+            "capacity": 0,
+            "maxStops": int(max_stops),
+            "useGroundNetwork": str(bool(use_ground_network)).lower(),
+            "matchInboundCarrier": "false",
+            "page": 0,
+            "pageSize": int(page_size),
+        }
+        full_url = f"{endpoint_url}?{urlencode(q_params)}"
+        request_urls.append(full_url)
 
-            payload = api_get_with_retry(endpoint_url, token, params=q_params)
+        if cache_key in st.session_state.trips_cache:
+            payload = st.session_state.trips_cache[cache_key]
+        else:
+            payload = api_get_rate_limited(
+                endpoint_url,
+                token,
+                params=q_params,
+                label=f"{origin_iata}-{dest_iata} Class {svc_class}",
+                status_placeholder=status_placeholder,
+            )
+            st.session_state.trips_cache[cache_key] = payload
 
-            if isinstance(payload, list):
-                class_trips.extend(payload)
-                break
+        if isinstance(payload, list):
+            trips_by_class[svc_class] = payload
+            continue
 
-            class_trips.extend(payload.get("data", []))
-            for inc in payload.get("included", []):
-                tmpl = inc.get("_template", "")
-                res = inc.get("resources", {})
-                if tmpl == "/api/v2/enterprises/{id}":
-                    included_enterprises.update(res)
-                elif tmpl == "/api/v2/airports/{id}":
-                    included_airports.update(res)
-                elif tmpl == "/api/v2/flights/{id}":
-                    included_flights.update(res)
-
-            pag = payload.get("pagination") or {}
-            total_pages = int(pag.get("pages", 1))
-            page += 1
-            if page > 20:
-                break
-
-        trips_by_class[svc_class] = class_trips
+        trips_by_class[svc_class] = payload.get("data", [])
+        for inc in payload.get("included", []):
+            tmpl = inc.get("_template", "")
+            res = inc.get("resources", {})
+            if tmpl == "/api/v2/enterprises/{id}":
+                included_enterprises.update(res)
+            elif tmpl == "/api/v2/airports/{id}":
+                included_airports.update(res)
+            elif tmpl == "/api/v2/flights/{id}":
+                included_flights.update(res)
 
     return {
         "origin_ap": orig_ap,
@@ -242,10 +352,6 @@ def normalize_trip_records(
     enterprise_id: int,
     airline_iata: str,
 ) -> pd.DataFrame:
-    """
-    Normalizes per-serviceClass trip responses into a unified DataFrame, identifying
-    own itineraries by Enterprise ID or Airline IATA Code.
-    """
     now_utc = datetime.now(timezone.utc)
     trips_by_class = bundle.get("trips_by_class", {})
     enterprises = bundle.get("enterprises", {})
@@ -335,7 +441,6 @@ def normalize_trip_records(
             elif layover_min is None:
                 layover_min = 0.0
 
-            # Extract price & seat availability for this serviceClass query
             price_as = parse_money_as(
                 trip.get("price") or trip.get("fare") or trip.get("totalPrice")
             )
@@ -346,7 +451,6 @@ def normalize_trip_records(
             )
             cap = trip.get("capacity") or trip.get("totalSeats")
 
-            # Check nested offer/fare object if top-level fields were nested
             offers = trip.get("offers") or trip.get("fares") or []
             if isinstance(offers, dict):
                 offers = list(offers.values())
@@ -390,10 +494,6 @@ def normalize_trip_records(
 
 
 def compute_time_bucketed_availability(df_own: pd.DataFrame) -> Dict[str, Any]:
-    """
-    Splits the 72h horizon into 0-24h (Mature Wave), 24-48h (Mid Window), and 48-72h (Unfilled Baseline)
-    so unbooked late flights do not distort capacity analysis.
-    """
     valid = df_own.dropna(subset=["avail_seats"]).copy()
     if valid.empty:
         return {
@@ -482,7 +582,6 @@ def generate_route_markdown_report(
     selected_classes: List[str],
     metrics: Dict[str, Any],
 ) -> str:
-    """Generates a structured Markdown competitiveness report for a single route."""
     orig_ap = bundle["origin_ap"]
     dest_ap = bundle["dest_ap"]
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -567,7 +666,7 @@ if "route_configs" not in st.session_state:
     ]
 
 
-# --- SIDEBAR: SETTINGS (NO API KEY INPUT) ---
+# --- SIDEBAR: SETTINGS ---
 with st.sidebar:
     st.header("🏢 Airline & Enterprise")
     enterprise_id = st.number_input("Enterprise ID", min_value=1, value=3313, step=1)
@@ -590,16 +689,24 @@ with st.sidebar:
     )
 
     st.markdown("---")
-    if st.button("🔄 Clear API Cache", use_container_width=True):
-        resolve_airport_by_iata.clear()
-        query_route_trips_by_class.clear()
+    # Show live rate-limit budget status
+    now_m = time.monotonic()
+    recent_calls = [
+        ts for ts in st.session_state.get("api_call_timestamps", [])
+        if (now_m - ts) < RATE_WINDOW_SECONDS
+    ]
+    st.caption(
+        f"⏱️ Rate Limit Guard: **{len(recent_calls)} / {MAX_REQUESTS_PER_MINUTE}** requests used in last 60s"
+    )
+    if st.button("🔄 Clear Results Cache", use_container_width=True):
+        st.session_state.trips_cache = {}
         st.rerun()
 
 
 # --- MAIN HEADER ---
 st.title(f"{airline_iata or 'Aurora Air HK'} — Route Competitiveness & ORS Analyzer")
 st.caption(
-    "One-by-one O&D Distribution Analysis, Time-Bucketed Seat Availability & Competitor Benchmarking"
+    "One-by-one O&D Distribution Analysis (Rate-Limited to 5 req/min), Time-Bucketed Seat Availability & Competitor Benchmarking"
 )
 
 token = get_airlinesim_token()
@@ -648,8 +755,12 @@ if not st.session_state.route_configs:
         "No routes queued yet. Enter an O&D pair above (e.g. `SYD-LHR`) and click **Add Route**."
     )
 else:
+    total_planned_calls = sum(len(r["classes"]) for r in st.session_state.route_configs)
+    est_wait_min = max(0, (total_planned_calls - 1) // MAX_REQUESTS_PER_MINUTE)
     st.markdown(
-        "**Queued Routes & Cabin Selection** *(All 3 classes enabled by default — uncheck to opt out)*:"
+        f"**Queued Routes & Cabin Selection** *(All 3 classes enabled by default — uncheck to opt out | "
+        f"Planned API calls: **{total_planned_calls}**"
+        f"{f' · ~{est_wait_min} min pacing' if est_wait_min > 0 else ''})*:"
     )
     to_remove = None
     for idx, cfg in enumerate(st.session_state.route_configs):
@@ -699,6 +810,8 @@ run_clicked = st.button(
     "🚀 Analyze All Queued Routes", type="primary", use_container_width=True
 )
 
+rate_status_box = st.empty()
+
 if run_clicked or st.session_state.get("analysis_active", False):
     st.session_state.analysis_active = True
 
@@ -720,7 +833,7 @@ if run_clicked or st.session_state.get("analysis_active", False):
 
         try:
             with st.spinner(
-                f"Querying AirlineSim Distribution System for {route_str} ({', '.join(selected_codes)})..."
+                f"Fetching {route_str} ({', '.join(selected_codes)}) with 5 req/min rate limiter..."
             ):
                 bundle = query_route_trips_by_class(
                     base_url=DEFAULT_API_BASE,
@@ -730,7 +843,8 @@ if run_clicked or st.session_state.get("analysis_active", False):
                     service_classes=selected_codes,
                     max_stops=int(max_stops),
                     use_ground_network=bool(use_ground_network),
-                    page_size=50,
+                    page_size=100,
+                    status_placeholder=rate_status_box,
                 )
         except Exception as exc:
             st.error(f"Failed to fetch `{route_str}`: {exc}")
