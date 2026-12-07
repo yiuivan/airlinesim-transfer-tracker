@@ -1,17 +1,19 @@
 """
 Aurora Air HK — Distribution System & ORS Route Competitiveness Analyzer
 Features:
-1. Strict Sliding-Window Rate Limiter (Max 5 API requests per 60 seconds + live countdown)
-2. Automatic AIRLINESIM_TOKEN authentication (no UI key prompt)
-3. Exact GET /api/v2/distribution-system/trips query format:
+1. Local airports.json ingestion from repo root (0 API calls spent on airport ID lookups)
+2. Strict pageSize=50 enforcement + Sliding-Window Rate Limiter (Max 5 requests per 60 seconds)
+3. Automatic AIRLINESIM_TOKEN authentication (no UI key prompt)
+4. Exact GET /api/v2/distribution-system/trips query format:
    originId, destinationId, serviceClass, searchType=ONEWAY, capacity=0,
-   maxStops, useGroundNetwork, matchInboundCarrier=false, page=0, pageSize=100
-4. Sidebar controls: Enterprise ID, Airline IATA Code (e.g. FA), maxStops (0/1/2), useGroundNetwork toggle
-5. One-by-one route queue with per-route opt-out cabin toggles (Y, C, F)
-6. Time-bucketed availability (0-24h, 24-48h, 48-72h), Time-Weighted Avail, Booking Velocity & Spill Risk
-7. Per-route Executive Summary Dashboard + full Markdown Report generator
+   maxStops, useGroundNetwork, matchInboundCarrier=false, page=0, pageSize=50
+5. Sidebar controls: Enterprise ID, Airline IATA Code (e.g. FA), maxStops (0/1/2), useGroundNetwork toggle
+6. One-by-one route queue with per-route opt-out cabin toggles (Y, C, F)
+7. Time-bucketed availability (0-24h, 24-48h, 48-72h), Time-Weighted Avail, Booking Velocity & Spill Risk
+8. Per-route Executive Summary Dashboard + full Markdown Report generator
 """
 
+import json
 import os
 import re
 import time
@@ -27,39 +29,16 @@ import streamlit as st
 
 # --- CONSTANTS ---
 DEFAULT_API_BASE = "https://paine.airlinesim.aero"
+MAX_PAGE_SIZE = 50
 MAX_REQUESTS_PER_MINUTE = 5
-RATE_WINDOW_SECONDS = 61.0  # 60s window + 1s safety buffer
+RATE_WINDOW_SECONDS = 61.0  # 60s rolling window + 1s safety buffer
+AIRPORTS_JSON_PATH = "airports.json"
 
 ALL_CLASSES = ["Economy (Y)", "Business (C)", "First (F)"]
 CLASS_CODE_MAP = {
     "Economy (Y)": "Y",
     "Business (C)": "C",
     "First (F)": "F",
-}
-
-# Pre-seeded common AirlineSim airport IDs to avoid burning API quota on airport search
-KNOWN_AIRPORT_IDS: Dict[str, Dict[str, Any]] = {
-    "HKG": {"id": 649, "iataCode": "HKG", "longName": "Hong Kong International"},
-    "TPE": {"id": 2919, "iataCode": "TPE", "longName": "Taipei Taiwan Taoyuan International"},
-    "PEK": {"id": 598, "iataCode": "PEK", "longName": "Beijing Capital"},
-    "PVG": {"id": 605, "iataCode": "PVG", "longName": "Shanghai Pu Dong"},
-    "SHA": {"id": 604, "iataCode": "SHA", "longName": "Shanghai Hongqiao"},
-    "CAN": {"id": 553, "iataCode": "CAN", "longName": "Guangzhou Baiyun"},
-    "HGH": {"id": 558, "iataCode": "HGH", "longName": "Hangzhou Xiaoshan"},
-    "CSX": {"id": 564, "iataCode": "CSX", "longName": "Changsha Huanghua"},
-    "KMG": {"id": 577, "iataCode": "KMG", "longName": "Kunming Changshui"},
-    "NKG": {"id": 593, "iataCode": "NKG", "longName": "Nanjing Lukou"},
-    "NGB": {"id": 597, "iataCode": "NGB", "longName": "Ningbo Lishe"},
-    "TAO": {"id": 600, "iataCode": "TAO", "longName": "Qingdao Jiaodong"},
-    "SYX": {"id": 603, "iataCode": "SYX", "longName": "Sanya Phoenix"},
-    "URC": {"id": 619, "iataCode": "URC", "longName": "Urumqi Tianshan"},
-    "WNZ": {"id": 623, "iataCode": "WNZ", "longName": "Wenzhou Longwan"},
-    "WUH": {"id": 624, "iataCode": "WUH", "longName": "Wuhan Tianhe"},
-    "XIY": {"id": 626, "iataCode": "XIY", "longName": "Xi An Xianyang"},
-    "XMN": {"id": 628, "iataCode": "XMN", "longName": "Xiamen Gaoqi"},
-    "CGO": {"id": 646, "iataCode": "CGO", "longName": "Zhengzhou Xinzheng"},
-    "FOC": {"id": 549, "iataCode": "FOC", "longName": "Fuzhou Changle"},
-    "HAK": {"id": 556, "iataCode": "HAK", "longName": "Haikou Meilan"},
 }
 
 # --- PAGE CONFIG ---
@@ -82,6 +61,54 @@ def get_airlinesim_token() -> str:
     return os.environ.get("AIRLINESIM_TOKEN", "").strip()
 
 
+# --- LOCAL AIRPORTS.JSON LOADER ---
+@st.cache_data(show_spinner=False)
+def load_local_airports_index(filepath: str = AIRPORTS_JSON_PATH) -> Dict[str, Dict[str, Any]]:
+    """
+    Loads airports.json from the repository root and indexes every airport by 3-letter IATA code.
+    Supports list-of-dicts, dict-keyed maps, and AirlineSim API wrapper payloads ({'data': [...]}).
+    """
+    if not os.path.exists(filepath):
+        return {}
+
+    with open(filepath, "r", encoding="utf-8-sig") as f:
+        raw = json.load(f)
+
+    records: List[Dict[str, Any]] = []
+    if isinstance(raw, list):
+        records = [x for x in raw if isinstance(x, dict)]
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("data"), list):
+            records.extend(x for x in raw["data"] if isinstance(x, dict))
+        if isinstance(raw.get("included"), list):
+            for inc in raw["included"]:
+                if isinstance(inc, dict) and isinstance(inc.get("resources"), dict):
+                    records.extend(
+                        v for v in inc["resources"].values() if isinstance(v, dict)
+                    )
+        if not records:
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    item = dict(v)
+                    if "iataCode" not in item and len(str(k).strip()) == 3:
+                        item["iataCode"] = str(k).strip().upper()
+                    records.append(item)
+
+    iata_index: Dict[str, Dict[str, Any]] = {}
+    for ap in records:
+        iata = str(
+            ap.get("iataCode") or ap.get("iata") or ap.get("code") or ""
+        ).strip().upper()
+        if len(iata) == 3 and ap.get("id") is not None:
+            iata_index[iata] = {
+                **ap,
+                "id": int(ap["id"]),
+                "iataCode": iata,
+            }
+
+    return iata_index
+
+
 # --- SLIDING-WINDOW RATE LIMITER (5 REQUESTS / 60 SECONDS) ---
 def wait_for_rate_limit_slot(
     label: str = "API request",
@@ -89,13 +116,12 @@ def wait_for_rate_limit_slot(
 ) -> None:
     """
     Ensures no more than 5 API calls occur within any rolling 61-second window.
-    Displays a live countdown timer if a pause is needed.
+    Displays a live countdown timer if pacing is required.
     """
     if "api_call_timestamps" not in st.session_state:
         st.session_state.api_call_timestamps = []
 
     now = time.monotonic()
-    # Keep only timestamps within the rolling 61-second window
     st.session_state.api_call_timestamps = [
         ts for ts in st.session_state.api_call_timestamps if (now - ts) < RATE_WINDOW_SECONDS
     ]
@@ -107,7 +133,7 @@ def wait_for_rate_limit_slot(
             rem = int(wait_sec) + 1
             for s in range(rem, 0, -1):
                 msg = (
-                    f"⏳ Rate limit protection (max 5 req/min): waiting **{s}s** "
+                    f"⏳ Rate limit guard (max 5 req/min): waiting **{s}s** "
                     f"before `{label}`..."
                 )
                 if status_placeholder is not None:
@@ -116,7 +142,6 @@ def wait_for_rate_limit_slot(
             if status_placeholder is not None:
                 status_placeholder.empty()
 
-    # Record timestamp right before issuing the request
     st.session_state.api_call_timestamps.append(time.monotonic())
 
 
@@ -214,22 +239,29 @@ def resolve_airport_by_iata(
     base_url: str,
     token: str,
     iata_code: str,
+    local_airports: Dict[str, Dict[str, Any]],
     status_placeholder: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Resolves a 3-letter IATA code using session cache + pre-seeded map before calling API."""
+    """
+    Resolves a 3-letter IATA code from local airports.json first (0 API requests),
+    falling back to /api/v2/airports/search only if not found locally.
+    """
     code = iata_code.strip().upper()
-    if "airport_cache" not in st.session_state:
-        st.session_state.airport_cache = dict(KNOWN_AIRPORT_IDS)
 
-    if code in st.session_state.airport_cache:
-        return st.session_state.airport_cache[code]
+    if code in local_airports:
+        return local_airports[code]
+
+    if "airport_fallback_cache" not in st.session_state:
+        st.session_state.airport_fallback_cache = {}
+    if code in st.session_state.airport_fallback_cache:
+        return st.session_state.airport_fallback_cache[code]
 
     url = f"{base_url.rstrip('/')}/api/v2/airports/search"
     payload = api_get_rate_limited(
         url,
         token,
         params={"phrase": code},
-        label=f"Airport lookup ({code})",
+        label=f"Fallback airport lookup ({code})",
         status_placeholder=status_placeholder,
     )
     items = payload.get("data", []) if isinstance(payload, dict) else payload
@@ -243,7 +275,7 @@ def resolve_airport_by_iata(
         matched = items[0]
 
     if matched:
-        st.session_state.airport_cache[code] = matched
+        st.session_state.airport_fallback_cache[code] = matched
     return matched
 
 
@@ -255,18 +287,26 @@ def query_route_trips_by_class(
     service_classes: Tuple[str, ...],
     max_stops: int,
     use_ground_network: bool,
-    page_size: int = 100,
+    local_airports: Dict[str, Dict[str, Any]],
+    page_size: int = MAX_PAGE_SIZE,
     status_placeholder: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
-    Checks session cache first; otherwise executes 1 rate-limited GET per selected serviceClass:
-    ?originId=...&destinationId=...&serviceClass=...&searchType=ONEWAY&capacity=0&maxStops=...&useGroundNetwork=...&matchInboundCarrier=false&page=0&pageSize=100
+    Resolves airport IDs from airports.json and executes 1 rate-limited GET per selected serviceClass
+    with pageSize capped at 50:
+    ?originId=...&destinationId=...&serviceClass=...&searchType=ONEWAY&capacity=0&maxStops=...&useGroundNetwork=...&matchInboundCarrier=false&page=0&pageSize=50
     """
     if "trips_cache" not in st.session_state:
         st.session_state.trips_cache = {}
 
-    orig_ap = resolve_airport_by_iata(base_url, token, origin_iata, status_placeholder)
-    dest_ap = resolve_airport_by_iata(base_url, token, dest_iata, status_placeholder)
+    effective_page_size = min(int(page_size), MAX_PAGE_SIZE)
+
+    orig_ap = resolve_airport_by_iata(
+        base_url, token, origin_iata, local_airports, status_placeholder
+    )
+    dest_ap = resolve_airport_by_iata(
+        base_url, token, dest_iata, local_airports, status_placeholder
+    )
 
     if not orig_ap:
         raise ValueError(f"Could not resolve origin IATA code '{origin_iata}'.")
@@ -290,7 +330,7 @@ def query_route_trips_by_class(
             svc_class,
             int(max_stops),
             bool(use_ground_network),
-            int(page_size),
+            effective_page_size,
         )
 
         q_params = {
@@ -303,7 +343,7 @@ def query_route_trips_by_class(
             "useGroundNetwork": str(bool(use_ground_network)).lower(),
             "matchInboundCarrier": "false",
             "page": 0,
-            "pageSize": int(page_size),
+            "pageSize": effective_page_size,
         }
         full_url = f"{endpoint_url}?{urlencode(q_params)}"
         request_urls.append(full_url)
@@ -659,6 +699,9 @@ def generate_route_markdown_report(
     return "\n".join(lines)
 
 
+# --- LOAD LOCAL AIRPORTS.JSON ---
+local_airports_db = load_local_airports_index(AIRPORTS_JSON_PATH)
+
 # --- SESSION STATE INITIALIZATION ---
 if "route_configs" not in st.session_state:
     st.session_state.route_configs = [
@@ -689,7 +732,11 @@ with st.sidebar:
     )
 
     st.markdown("---")
-    # Show live rate-limit budget status
+    if local_airports_db:
+        st.caption(f"🗄️ `airports.json`: **{len(local_airports_db):,}** airports loaded locally")
+    else:
+        st.caption("⚠️ `airports.json` not found in repo root (using API fallback)")
+
     now_m = time.monotonic()
     recent_calls = [
         ts for ts in st.session_state.get("api_call_timestamps", [])
@@ -706,7 +753,7 @@ with st.sidebar:
 # --- MAIN HEADER ---
 st.title(f"{airline_iata or 'Aurora Air HK'} — Route Competitiveness & ORS Analyzer")
 st.caption(
-    "One-by-one O&D Distribution Analysis (Rate-Limited to 5 req/min), Time-Bucketed Seat Availability & Competitor Benchmarking"
+    "One-by-one O&D Distribution Analysis (pageSize=50, 5 req/min paced), Time-Bucketed Seat Availability & Competitor Benchmarking"
 )
 
 token = get_airlinesim_token()
@@ -759,7 +806,7 @@ else:
     est_wait_min = max(0, (total_planned_calls - 1) // MAX_REQUESTS_PER_MINUTE)
     st.markdown(
         f"**Queued Routes & Cabin Selection** *(All 3 classes enabled by default — uncheck to opt out | "
-        f"Planned API calls: **{total_planned_calls}**"
+        f"Planned trips API calls: **{total_planned_calls}**"
         f"{f' · ~{est_wait_min} min pacing' if est_wait_min > 0 else ''})*:"
     )
     to_remove = None
@@ -833,7 +880,7 @@ if run_clicked or st.session_state.get("analysis_active", False):
 
         try:
             with st.spinner(
-                f"Fetching {route_str} ({', '.join(selected_codes)}) with 5 req/min rate limiter..."
+                f"Fetching {route_str} ({', '.join(selected_codes)}) with pageSize=50 & 5 req/min rate limiter..."
             ):
                 bundle = query_route_trips_by_class(
                     base_url=DEFAULT_API_BASE,
@@ -843,7 +890,8 @@ if run_clicked or st.session_state.get("analysis_active", False):
                     service_classes=selected_codes,
                     max_stops=int(max_stops),
                     use_ground_network=bool(use_ground_network),
-                    page_size=100,
+                    local_airports=local_airports_db,
+                    page_size=MAX_PAGE_SIZE,
                     status_placeholder=rate_status_box,
                 )
         except Exception as exc:
