@@ -107,7 +107,7 @@ def parse_trips(raw_json):
         "trips": parsed,
     }
 
-def fetch_trips(origin_id, dest_id, service_class, plating_carrier_id=None, max_retries=5):
+def fetch_trips(origin_id, dest_id, service_class, plating_carrier_id=None, max_retries=6):
     params = {
         "originId": origin_id,
         "destinationId": dest_id,
@@ -127,7 +127,8 @@ def fetch_trips(origin_id, dest_id, service_class, plating_carrier_id=None, max_
         resp = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=30)
         if resp.status_code == 429:
             retry_after = int(resp.headers.get("Retry-After", 15))
-            wait_sec = retry_after + 2
+            # Wait at least Retry-After + 3s, scaling up if the rolling window hasn't cleared yet
+            wait_sec = max(retry_after + 3, 10 * attempt)
             print(f"Rate limited (429). Waiting {wait_sec}s before retry {attempt}/{max_retries}...")
             time.sleep(wait_sec)
             continue
@@ -159,12 +160,19 @@ def main():
         # 1. Top 50 market benchmark
         raw_market = fetch_trips(orig_id, dest_id, route["serviceClass"])
         parsed_market = parse_trips(raw_market)
-        time.sleep(1)  # Respect per-account rate limit on expensive trips endpoint
+        time.sleep(13)
 
-        # 2. Dedicated query for your own airline's plated options
-        raw_mine = fetch_trips(orig_id, dest_id, route["serviceClass"], plating_carrier_id=MY_ENTERPRISE_ID)
-        parsed_mine = parse_trips(raw_mine)
-        time.sleep(1)
+        # 2. Only run dedicated carrier query if your airline didn't appear in Top 50
+        already_in_top50 = any(t["myAirline"] for t in parsed_market["trips"])
+        if already_in_top50:
+            parsed_mine = {
+                "totalMarketOptions": parsed_market["totalMarketOptions"],
+                "trips": [t for t in parsed_market["trips"] if t["myAirline"]],
+            }
+        else:
+            raw_mine = fetch_trips(orig_id, dest_id, route["serviceClass"], plating_carrier_id=MY_ENTERPRISE_ID)
+            parsed_mine = parse_trips(raw_mine)
+            time.sleep(13)
 
         market_report_input[label] = {
             "top50Market": parsed_market,
