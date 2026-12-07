@@ -1,0 +1,36 @@
+name: Build Airports Directory
+
+on:
+  workflow_dispatch:  # Manual trigger button only
+
+permissions:
+  contents: write  # Allows GitHub Actions to save airports.json back to your repo
+
+jobs:
+  build-airports:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch all airport IDs
+        env:
+          AIRLINESIM_TOKEN: ${{ secrets.AIRLINESIM_TOKEN }}
+        run: python build_airports.py
+
+      - name: Commit and push airports.json
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add airports.json
+          git diff --quiet && git diff --staged --quiet || git commit -m "Build airports.json directory"
+          git push
