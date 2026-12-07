@@ -28,7 +28,7 @@ jobs:
         env:
           AIRLINESIM_TOKEN: ${{ secrets.AIRLINESIM_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python analyze_hkg.py
+        run: python -u analyze_hkg.py
 
       - name: Commit and push daily report & JSON snapshot
         run: |
