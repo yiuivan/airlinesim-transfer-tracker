@@ -18,8 +18,8 @@ st.set_page_config(
 )
 
 API_BASE_URL = "https://paine.airlinesim.aero/api/v2/distribution-system/trips"
-RATE_LIMIT_MAX_CALLS = 5
-RATE_LIMIT_WINDOW_SEC = 60.0
+RATE_LIMIT_MAX_CALLS = 2
+RATE_LIMIT_WINDOW_SEC = 10.0
 DEFAULT_MY_CARRIER_ID = 3313  # Aurora Air HK (FA)
 
 
