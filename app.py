@@ -19,7 +19,7 @@ st.set_page_config(
 
 API_BASE_URL = "https://paine.airlinesim.aero/api/v2/distribution-system/trips"
 MAX_RATE_LIMIT_RETRIES = 10
-MIN_SECONDS_BETWEEN_CALLS = 12.2
+MIN_SECONDS_BETWEEN_CALLS = 6.2
 DEFAULT_MY_CARRIER_ID = 3313  # Aurora Air HK (FA)
 
 
