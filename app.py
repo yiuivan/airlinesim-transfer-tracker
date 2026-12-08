@@ -1,7 +1,7 @@
 import json
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -329,6 +329,7 @@ def parse_trips_response(
                 "Stops": stops,
                 "Flights": " / ".join(leg_codes),
                 "Aircraft": " / ".join(leg_aircraft),
+                "Departure_DT": dep_dt,
                 "Departure (UTC)": dep_dt.strftime("%Y-%m-%d %H:%M") if dep_dt else "",
                 "Arrival (UTC)": arr_dt.strftime("%Y-%m-%d %H:%M") if arr_dt else "",
                 "Total Duration": format_minutes(total_duration_min),
@@ -385,7 +386,6 @@ def validate_route_table(
             errors.append(f"Row {row_num} ({orig}-{dest}): Select at least one cabin class (Y, C, or F).")
             continue
 
-        # Expand into two one-way directional routes
         directions = [
             (orig, dest, int(iata_map[orig]["id"]), int(iata_map[dest]["id"])),
             (dest, orig, int(iata_map[dest]["id"]), int(iata_map[orig]["id"])),
@@ -419,6 +419,19 @@ def render_route_dashboard(route_df: pd.DataFrame, route_pag_df: pd.DataFrame, s
     if route_df.empty:
         st.info(f"No itineraries match the current filters for **{sector_name}**.")
         return
+
+    # Flag itineraries departing within the first 24 hours of this sector's CRS window
+    valid_deps = route_df["Departure_DT"].dropna()
+    if not valid_deps.empty:
+        window_start = valid_deps.min()
+        cutoff_24h = window_start + timedelta(hours=24)
+        route_df["Within_24h"] = route_df["Departure_DT"].apply(
+            lambda dt: bool(dt is not None and dt < cutoff_24h)
+        )
+    else:
+        route_df["Within_24h"] = False
+
+    route_df["Seats_24h"] = route_df["Seats Avail"].where(route_df["Within_24h"], 0)
 
     my_df = route_df[route_df["Group"].str.startswith("My Airline")]
     comp_df = route_df[~route_df["Group"].str.startswith("My Airline")]
@@ -473,6 +486,7 @@ def render_route_dashboard(route_df: pd.DataFrame, route_pag_df: pd.DataFrame, s
                 Avg_Fare=("Price (AS$)", "mean"),
                 Avg_Duration_Min=("Duration (min)", "mean"),
                 Avg_Transfer_Min=("Transfer (min)", lambda s: s[s > 0].mean() if (s > 0).any() else 0.0),
+                Open_Seats_24h=("Seats_24h", "sum"),
                 Open_Seats_Sum=("Seats Avail", "sum"),
             )
             .sort_values(["Class", "Group", "Avg_Fare"])
@@ -495,9 +509,24 @@ def render_route_dashboard(route_df: pd.DataFrame, route_pag_df: pd.DataFrame, s
             "Avg Fare",
             "Avg Duration",
             "Avg Layover",
+            "Open_Seats_24h",
             "Open_Seats_Sum",
         ]
-        st.dataframe(summary[display_cols], use_container_width=True, hide_index=True)
+        st.dataframe(
+            summary[display_cols],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Open_Seats_24h": st.column_config.NumberColumn(
+                    "-24h Open Seats",
+                    help="Remaining open seats departing within the first 24 hours (where active bookings roll in).",
+                ),
+                "Open_Seats_Sum": st.column_config.NumberColumn(
+                    "72h Open Seats",
+                    help="Total remaining open seats across the entire returned 72-hour CRS window.",
+                ),
+            },
+        )
 
     with tab_hubs:
         st.subheader(f"Connecting Itinerary & Hub Efficiency — {sector_name}")
@@ -835,7 +864,6 @@ def main():
 
         st.divider()
 
-        # Global post-query filters applied across route views
         f1, f2, f3 = st.columns(3)
         class_filter = f1.multiselect(
             "Filter Class",
@@ -856,7 +884,6 @@ def main():
         if only_available:
             filtered = filtered[filtered["Seats Avail"] > 0]
 
-        # Preserve directional query order for route tabs
         ordered_sectors = [
             s for s in st.session_state.get("queried_sectors", [])
             if s in df["Sector"].unique()
