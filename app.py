@@ -348,19 +348,18 @@ def validate_route_table(
     edited_df: pd.DataFrame, iata_map: Dict[str, Any]
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """
-    Validate each row in the route editor table and return structured tasks
-    with per-route class selections.
+    Validate each row in the route editor table and expand every valid row into
+    two directional one-way queries (Origin -> Destination and Destination -> Origin).
     """
     valid_tasks: List[Dict[str, Any]] = []
     errors: List[str] = []
-    seen = set()
+    seen_directions = set()
 
     for idx, row in edited_df.iterrows():
         row_num = int(idx) + 1
         orig = str(row.get("Origin") or "").strip().upper()
         dest = str(row.get("Destination") or "").strip().upper()
 
-        # Skip completely blank trailing rows added by user
         if not orig and not dest:
             continue
 
@@ -386,23 +385,208 @@ def validate_route_table(
             errors.append(f"Row {row_num} ({orig}-{dest}): Select at least one cabin class (Y, C, or F).")
             continue
 
-        if (orig, dest) in seen:
-            errors.append(f"Row {row_num}: Duplicate route `{orig}-{dest}` ignored.")
-            continue
+        # Expand into two one-way directional routes
+        directions = [
+            (orig, dest, int(iata_map[orig]["id"]), int(iata_map[dest]["id"])),
+            (dest, orig, int(iata_map[dest]["id"]), int(iata_map[orig]["id"])),
+        ]
 
-        seen.add((orig, dest))
-        valid_tasks.append(
-            {
-                "orig": orig,
-                "dest": dest,
-                "sector": f"{orig}-{dest}",
-                "orig_id": int(iata_map[orig]["id"]),
-                "dest_id": int(iata_map[dest]["id"]),
-                "classes": classes,
-            }
-        )
+        for d_orig, d_dest, d_orig_id, d_dest_id in directions:
+            if (d_orig, d_dest) in seen_directions:
+                errors.append(f"Row {row_num}: Duplicate directional sector `{d_orig}-{d_dest}` ignored.")
+                continue
+
+            seen_directions.add((d_orig, d_dest))
+            valid_tasks.append(
+                {
+                    "orig": d_orig,
+                    "dest": d_dest,
+                    "sector": f"{d_orig}-{d_dest}",
+                    "orig_id": d_orig_id,
+                    "dest_id": d_dest_id,
+                    "classes": classes,
+                }
+            )
 
     return valid_tasks, errors
+
+
+# -----------------------------------------------------------------------------
+# Per-Route Analytics Renderer
+# -----------------------------------------------------------------------------
+def render_route_dashboard(route_df: pd.DataFrame, route_pag_df: pd.DataFrame, sector_name: str) -> None:
+    """Render isolated KPIs and comparative tables for a single directional route."""
+    if route_df.empty:
+        st.info(f"No itineraries match the current filters for **{sector_name}**.")
+        return
+
+    my_df = route_df[route_df["Group"].str.startswith("My Airline")]
+    comp_df = route_df[~route_df["Group"].str.startswith("My Airline")]
+
+    # Per-Route Key Metrics
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Total Itineraries", len(route_df))
+    k2.metric(
+        "My Airline Options",
+        len(my_df),
+        delta=f"{(len(my_df) / len(route_df) * 100):.1f}% share" if len(route_df) else "0%",
+    )
+    k3.metric(
+        "My Transfer Connections",
+        int((my_df["Stops"] > 0).sum()),
+    )
+    k4.metric(
+        "My Avg Fare vs Market",
+        f"AS$ {my_df['Price (AS$)'].mean():,.0f}" if not my_df.empty else "N/A",
+        delta=(
+            f"{my_df['Price (AS$)'].mean() - comp_df['Price (AS$)'].mean():+,.0f} vs comp"
+            if (not my_df.empty and not comp_df.empty)
+            else None
+        ),
+        delta_color="inverse",
+    )
+    k5.metric(
+        "My Avg Transfer Wait",
+        format_minutes(my_df[my_df["Stops"] > 0]["Transfer (min)"].mean())
+        if not my_df[my_df["Stops"] > 0].empty
+        else "N/A",
+    )
+
+    tab_bench, tab_hubs, tab_all, tab_meta = st.tabs(
+        [
+            "📊 Carrier Benchmark",
+            "🔄 Transfer Hub & Layover Analysis",
+            "📋 All Itineraries Explorer",
+            "📑 API Pagination Coverage",
+        ]
+    )
+
+    with tab_bench:
+        st.subheader(f"My Airline vs. Competitors — {sector_name}")
+        summary = (
+            route_df.groupby(["Class", "Group", "Carrier"], as_index=False)
+            .agg(
+                Itineraries=("Flights", "count"),
+                Direct=("Stops", lambda s: int((s == 0).sum())),
+                Connecting=("Stops", lambda s: int((s > 0).sum())),
+                Min_Fare=("Price (AS$)", "min"),
+                Avg_Fare=("Price (AS$)", "mean"),
+                Avg_Duration_Min=("Duration (min)", "mean"),
+                Avg_Transfer_Min=("Transfer (min)", lambda s: s[s > 0].mean() if (s > 0).any() else 0.0),
+                Open_Seats_Sum=("Seats Avail", "sum"),
+            )
+            .sort_values(["Class", "Group", "Avg_Fare"])
+        )
+        summary["Avg Duration"] = summary["Avg_Duration_Min"].apply(format_minutes)
+        summary["Avg Layover"] = summary["Avg_Transfer_Min"].apply(
+            lambda m: format_minutes(m) if m > 0 else "—"
+        )
+        summary["Min Fare"] = summary["Min_Fare"].map(lambda x: f"AS$ {x:,.0f}")
+        summary["Avg Fare"] = summary["Avg_Fare"].map(lambda x: f"AS$ {x:,.0f}")
+
+        display_cols = [
+            "Class",
+            "Group",
+            "Carrier",
+            "Itineraries",
+            "Direct",
+            "Connecting",
+            "Min Fare",
+            "Avg Fare",
+            "Avg Duration",
+            "Avg Layover",
+            "Open_Seats_Sum",
+        ]
+        st.dataframe(summary[display_cols], use_container_width=True, hide_index=True)
+
+    with tab_hubs:
+        st.subheader(f"Connecting Itinerary & Hub Efficiency — {sector_name}")
+        conn_df = route_df[route_df["Stops"] > 0].copy()
+        if conn_df.empty:
+            st.info("No multi-segment connecting itineraries found in the current selection (try `maxStops >= 1`).")
+        else:
+            hub_summary = (
+                conn_df.groupby(["Class", "Group", "Carrier", "Via"], as_index=False)
+                .agg(
+                    Connections=("Flights", "count"),
+                    Min_Layover_Min=("Transfer (min)", "min"),
+                    Avg_Layover_Min=("Transfer (min)", "mean"),
+                    Max_Layover_Min=("Transfer (min)", "max"),
+                    Avg_Total_Dur=("Duration (min)", "mean"),
+                    Avg_Fare=("Price (AS$)", "mean"),
+                    Avail_Options=("Seats Avail", lambda s: int((s > 0).sum())),
+                )
+                .sort_values(["Class", "Avg_Total_Dur"])
+            )
+            hub_summary["Min Layover"] = hub_summary["Min_Layover_Min"].apply(format_minutes)
+            hub_summary["Avg Layover"] = hub_summary["Avg_Layover_Min"].apply(format_minutes)
+            hub_summary["Max Layover"] = hub_summary["Max_Layover_Min"].apply(format_minutes)
+            hub_summary["Avg Total Time"] = hub_summary["Avg_Total_Dur"].apply(format_minutes)
+            hub_summary["Avg Fare"] = hub_summary["Avg_Fare"].map(lambda x: f"AS$ {x:,.0f}")
+
+            st.dataframe(
+                hub_summary[
+                    [
+                        "Class",
+                        "Group",
+                        "Carrier",
+                        "Via",
+                        "Connections",
+                        "Avail_Options",
+                        "Min Layover",
+                        "Avg Layover",
+                        "Max Layover",
+                        "Avg Total Time",
+                        "Avg Fare",
+                    ]
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    with tab_all:
+        st.subheader(f"Detailed Itinerary Comparison — {sector_name}")
+        sort_by = st.selectbox(
+            "Sort itineraries by",
+            options=["Duration (min)", "Price (AS$)", "Transfer (min)", "Departure (UTC)", "Seats Avail"],
+            index=0,
+            key=f"sort_{sector_name}",
+        )
+        sorted_df = route_df.sort_values(
+            by=["Class", sort_by],
+            ascending=[True, sort_by != "Seats Avail"],
+        )
+
+        table_cols = [
+            "Class",
+            "Group",
+            "Carrier",
+            "Routing",
+            "Stops",
+            "Flights",
+            "Aircraft",
+            "Departure (UTC)",
+            "Arrival (UTC)",
+            "Total Duration",
+            "Transfer Time",
+            "Price (AS$)",
+            "Seats Avail",
+        ]
+        st.dataframe(sorted_df[table_cols], use_container_width=True, hide_index=True)
+
+        csv_data = sorted_df[table_cols].to_csv(index=False).encode("utf-8")
+        st.download_button(
+            f"⬇️ Download {sector_name} Results (CSV)",
+            data=csv_data,
+            file_name=f"airlinesim_{sector_name.lower()}_analysis.csv",
+            mime="text/csv",
+            key=f"dl_{sector_name}",
+        )
+
+    with tab_meta:
+        st.subheader(f"API Pagination & Coverage — {sector_name}")
+        if not route_pag_df.empty:
+            st.dataframe(route_pag_df, use_container_width=True, hide_index=True)
 
 
 # -----------------------------------------------------------------------------
@@ -410,7 +594,7 @@ def validate_route_table(
 # -----------------------------------------------------------------------------
 def main():
     st.title("✈️ AirlineSim Transfer & Connection Analyzer")
-    st.caption("Paine Server • Per-Route Class Selection & Transfer Benchmarking (5-Query/Min Rate Protection)")
+    st.caption("Paine Server • Bidirectional O&D Transfer Benchmarking (5-Query/Min Rate Protection)")
 
     iata_map, id_to_iata = load_airports("airports.json")
     if not iata_map:
@@ -485,16 +669,18 @@ def main():
             st.caption(f"Oldest call expires in **{reset_in:.1f}s**")
 
     # -------------------------------------------------------------------------
-    # Main Input Panel: One Line per Route with Individual Class Toggles
+    # Main Input Panel: One Line per Route Pair -> Two One-Way Queries
     # -------------------------------------------------------------------------
-    st.subheader("Routes & Cabin Classes")
-    st.caption("Add or delete rows below (`+` at the bottom of the table adds a route; select a row's left checkbox and press `Delete` to remove it).")
+    st.subheader("Route Pairs & Cabin Classes")
+    st.caption(
+        "Each row automatically queries **both directions** as two separate one-way routes "
+        "(e.g., `HKG` + `TPE` queries both `HKG-TPE` and `TPE-HKG`)."
+    )
 
     if "route_rows" not in st.session_state:
         st.session_state["route_rows"] = pd.DataFrame(
             [
-                {"Origin": "HKG", "Destination": "TPE", "Y": True, "C": True, "F": True},
-                {"Origin": "SYD", "Destination": "LHR", "Y": True, "C": True, "F": False},
+                {"Origin": "HKG", "Destination": "TPE", "Y": True, "C": True, "F": False},
             ]
         )
 
@@ -505,14 +691,14 @@ def main():
         hide_index=True,
         column_config={
             "Origin": st.column_config.TextColumn(
-                "Origin (IATA)",
+                "Airport A (IATA)",
                 help="3-letter IATA airport code (e.g. HKG, SYD)",
                 max_chars=3,
                 required=True,
                 default="",
             ),
             "Destination": st.column_config.TextColumn(
-                "Destination (IATA)",
+                "Airport B (IATA)",
                 help="3-letter IATA airport code (e.g. TPE, LHR)",
                 max_chars=3,
                 required=True,
@@ -547,12 +733,12 @@ def main():
         route_breakdown = ", ".join(f"{t['sector']} ({'/'.join(t['classes'])})" for t in valid_tasks)
         eta_note = f" (~{est_wait_sec}s cooldown if uncached)" if est_wait_sec > 0 else " (fits in 1 burst)"
         st.info(
-            f"**Planned Workload:** {len(valid_tasks)} route(s) · {total_class_pairs} class query(ies) "
+            f"**Planned Workload:** {len(valid_tasks)} directional route(s) · {total_class_pairs} class query(ies) "
             f"× {max_pages} page(s) = **{total_planned_queries} API call(s)**{eta_note}\n\n"
             f"**Queue:** {route_breakdown}"
         )
     else:
-        st.warning("Add at least one valid route with one or more selected classes (Y, C, F).")
+        st.warning("Add at least one valid route pair with one or more selected classes (Y, C, F).")
 
     run_clicked = st.button(
         "🚀 Run Transfer Analysis",
@@ -638,9 +824,10 @@ def main():
 
         st.session_state["results_df"] = pd.DataFrame(all_rows)
         st.session_state["pagination_df"] = pd.DataFrame(pagination_meta)
+        st.session_state["queried_sectors"] = [t["sector"] for t in valid_tasks]
 
     # -------------------------------------------------------------------------
-    # Analytics & Comparative Views
+    # Per-Route Analytics & Comparative Views
     # -------------------------------------------------------------------------
     if "results_df" in st.session_state and not st.session_state["results_df"].empty:
         df: pd.DataFrame = st.session_state["results_df"].copy()
@@ -648,202 +835,46 @@ def main():
 
         st.divider()
 
-        f1, f2, f3, f4 = st.columns(4)
-        sector_filter = f1.multiselect(
-            "Filter Sector",
-            options=sorted(df["Sector"].unique()),
-            default=sorted(df["Sector"].unique()),
-        )
-        class_filter = f2.multiselect(
+        # Global post-query filters applied across route views
+        f1, f2, f3 = st.columns(3)
+        class_filter = f1.multiselect(
             "Filter Class",
             options=sorted(df["Class"].unique()),
             default=sorted(df["Class"].unique()),
         )
-        group_filter = f3.multiselect(
+        group_filter = f2.multiselect(
             "Filter Operator Group",
             options=sorted(df["Group"].unique()),
             default=sorted(df["Group"].unique()),
         )
-        only_available = f4.checkbox("Only Seats Avail > 0", value=False)
+        only_available = f3.checkbox("Only Seats Avail > 0", value=False)
 
         filtered = df[
-            df["Sector"].isin(sector_filter)
-            & df["Class"].isin(class_filter)
+            df["Class"].isin(class_filter)
             & df["Group"].isin(group_filter)
         ]
         if only_available:
             filtered = filtered[filtered["Seats Avail"] > 0]
 
-        my_df = filtered[filtered["Group"].str.startswith("My Airline")]
-        comp_df = filtered[~filtered["Group"].str.startswith("My Airline")]
+        # Preserve directional query order for route tabs
+        ordered_sectors = [
+            s for s in st.session_state.get("queried_sectors", [])
+            if s in df["Sector"].unique()
+        ]
+        for s in sorted(df["Sector"].unique()):
+            if s not in ordered_sectors:
+                ordered_sectors.append(s)
 
-        k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Total Itineraries", len(filtered))
-        k2.metric(
-            "My Airline Options",
-            len(my_df),
-            delta=f"{(len(my_df)/len(filtered)*100):.1f}% share" if len(filtered) else "0%",
-        )
-        k3.metric(
-            "My Transfer Connections",
-            int((my_df["Stops"] > 0).sum()),
-        )
-        k4.metric(
-            "My Avg Fare vs Market",
-            f"AS$ {my_df['Price (AS$)'].mean():,.0f}" if not my_df.empty else "N/A",
-            delta=(
-                f"{my_df['Price (AS$)'].mean() - comp_df['Price (AS$)'].mean():+,.0f} vs comp"
-                if (not my_df.empty and not comp_df.empty)
-                else None
-            ),
-            delta_color="inverse",
-        )
-        k5.metric(
-            "My Avg Transfer Wait",
-            format_minutes(my_df[my_df["Stops"] > 0]["Transfer (min)"].mean())
-            if not my_df[my_df["Stops"] > 0].empty
-            else "N/A",
-        )
-
-        tab_bench, tab_hubs, tab_all, tab_meta = st.tabs(
-            [
-                "📊 Sector & Carrier Benchmark",
-                "🔄 Transfer Hub & Layover Analysis",
-                "📋 All Itineraries Explorer",
-                "📑 API Pagination Coverage",
-            ]
-        )
-
-        with tab_bench:
-            st.subheader("My Airline vs. Competitors by Sector & Class")
-            if filtered.empty:
-                st.info("No itineraries match the current filters.")
-            else:
-                summary = (
-                    filtered.groupby(["Sector", "Class", "Group", "Carrier"], as_index=False)
-                    .agg(
-                        Itineraries=("Flights", "count"),
-                        Direct=("Stops", lambda s: int((s == 0).sum())),
-                        Connecting=("Stops", lambda s: int((s > 0).sum())),
-                        Min_Fare=("Price (AS$)", "min"),
-                        Avg_Fare=("Price (AS$)", "mean"),
-                        Avg_Duration_Min=("Duration (min)", "mean"),
-                        Avg_Transfer_Min=("Transfer (min)", lambda s: s[s > 0].mean() if (s > 0).any() else 0.0),
-                        Open_Seats_Sum=("Seats Avail", "sum"),
-                    )
-                    .sort_values(["Sector", "Class", "Group", "Avg_Fare"])
+        route_tabs = st.tabs([f"🛫 {sector}" for sector in ordered_sectors])
+        for tab, sector_name in zip(route_tabs, ordered_sectors):
+            with tab:
+                route_slice = filtered[filtered["Sector"] == sector_name].copy()
+                pag_slice = (
+                    pag_df[pag_df["Sector"] == sector_name].copy()
+                    if not pag_df.empty
+                    else pd.DataFrame()
                 )
-                summary["Avg Duration"] = summary["Avg_Duration_Min"].apply(format_minutes)
-                summary["Avg Layover"] = summary["Avg_Transfer_Min"].apply(
-                    lambda m: format_minutes(m) if m > 0 else "—"
-                )
-                summary["Min Fare"] = summary["Min_Fare"].map(lambda x: f"AS$ {x:,.0f}")
-                summary["Avg Fare"] = summary["Avg_Fare"].map(lambda x: f"AS$ {x:,.0f}")
-
-                display_cols = [
-                    "Sector",
-                    "Class",
-                    "Group",
-                    "Carrier",
-                    "Itineraries",
-                    "Direct",
-                    "Connecting",
-                    "Min Fare",
-                    "Avg Fare",
-                    "Avg Duration",
-                    "Avg Layover",
-                    "Open_Seats_Sum",
-                ]
-                st.dataframe(summary[display_cols], use_container_width=True, hide_index=True)
-
-        with tab_hubs:
-            st.subheader("Connecting Itinerary & Hub Efficiency Breakdown")
-            conn_df = filtered[filtered["Stops"] > 0].copy()
-            if conn_df.empty:
-                st.info("No multi-segment connecting itineraries found in the current selection (try `maxStops >= 1`).")
-            else:
-                hub_summary = (
-                    conn_df.groupby(["Sector", "Class", "Group", "Carrier", "Via"], as_index=False)
-                    .agg(
-                        Connections=("Flights", "count"),
-                        Min_Layover_Min=("Transfer (min)", "min"),
-                        Avg_Layover_Min=("Transfer (min)", "mean"),
-                        Max_Layover_Min=("Transfer (min)", "max"),
-                        Avg_Total_Dur=("Duration (min)", "mean"),
-                        Avg_Fare=("Price (AS$)", "mean"),
-                        Avail_Options=("Seats Avail", lambda s: int((s > 0).sum())),
-                    )
-                    .sort_values(["Sector", "Class", "Avg_Total_Dur"])
-                )
-                hub_summary["Min Layover"] = hub_summary["Min_Layover_Min"].apply(format_minutes)
-                hub_summary["Avg Layover"] = hub_summary["Avg_Layover_Min"].apply(format_minutes)
-                hub_summary["Max Layover"] = hub_summary["Max_Layover_Min"].apply(format_minutes)
-                hub_summary["Avg Total Time"] = hub_summary["Avg_Total_Dur"].apply(format_minutes)
-                hub_summary["Avg Fare"] = hub_summary["Avg_Fare"].map(lambda x: f"AS$ {x:,.0f}")
-
-                st.dataframe(
-                    hub_summary[
-                        [
-                            "Sector",
-                            "Class",
-                            "Group",
-                            "Carrier",
-                            "Via",
-                            "Connections",
-                            "Avail_Options",
-                            "Min Layover",
-                            "Avg Layover",
-                            "Max Layover",
-                            "Avg Total Time",
-                            "Avg Fare",
-                        ]
-                    ],
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-        with tab_all:
-            st.subheader("Detailed Itinerary Comparison Table")
-            sort_by = st.selectbox(
-                "Sort itineraries by",
-                options=["Duration (min)", "Price (AS$)", "Transfer (min)", "Departure (UTC)", "Seats Avail"],
-                index=0,
-            )
-            sorted_df = filtered.sort_values(
-                by=["Sector", "Class", sort_by],
-                ascending=[True, True, sort_by != "Seats Avail"],
-            )
-
-            table_cols = [
-                "Sector",
-                "Class",
-                "Group",
-                "Carrier",
-                "Routing",
-                "Stops",
-                "Flights",
-                "Aircraft",
-                "Departure (UTC)",
-                "Arrival (UTC)",
-                "Total Duration",
-                "Transfer Time",
-                "Price (AS$)",
-                "Seats Avail",
-            ]
-            st.dataframe(sorted_df[table_cols], use_container_width=True, hide_index=True)
-
-            csv_data = sorted_df[table_cols].to_csv(index=False).encode("utf-8")
-            st.download_button(
-                "⬇️ Download Filtered Results (CSV)",
-                data=csv_data,
-                file_name="airlinesim_transfer_analysis.csv",
-                mime="text/csv",
-            )
-
-        with tab_meta:
-            st.subheader("API Pagination & Coverage Check")
-            if not pag_df.empty:
-                st.dataframe(pag_df, use_container_width=True, hide_index=True)
+                render_route_dashboard(route_slice, pag_slice, sector_name)
 
     elif "results_df" in st.session_state:
         st.warning("The API returned 0 itineraries for the requested sectors and parameters.")
