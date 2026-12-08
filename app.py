@@ -1,773 +1,806 @@
-"""
-Aurora Air HK — AirlineSim Route & Competitor Intelligence Dashboard
-Features:
-1. One-by-one ORIG-DEST route entry queue (e.g. SYD-LHR, MEL-MAN, HKG-TPE)
-2. Executive on-dashboard summary cards & competitive delta metrics per route
-3. Time-bucketed availability (0-24h / 24-48h / 48-72h), Time-Weighted Avail,
-   and Booking Curve Velocity replacing misleading raw 72h max availability
-4. Full per-route Markdown report viewer & combined export
-"""
-
+import json
+import os
 import re
-from dataclasses import dataclass
-from datetime import datetime, timezone
+import time
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 import requests
 import streamlit as st
 
-# --- PAGE CONFIG ---
+# -----------------------------------------------------------------------------
+# Page Configuration & Constants
+# -----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="Aurora Air HK — Route Competitor Intelligence",
+    page_title="Aurora Air HK | Transfer & Connection Analyzer",
     page_icon="✈️",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
-DEFAULT_API_BASE = "https://paine.airlinesim.aero"
+API_BASE_URL = "https://paine.airlinesim.aero/api/v2/distribution-system/trips"
+RATE_LIMIT_MAX_CALLS = 5
+RATE_LIMIT_WINDOW_SEC = 60.0
+DEFAULT_MY_CARRIER_ID = 3313  # Aurora Air HK (FA)
 
 
-# --- DATA STRUCTURES ---
-@dataclass
-class ItineraryOption:
-    carrier_code: str
-    carrier_name: str
-    is_own: bool
-    flight_numbers: str
-    stops: int
-    departure_utc: datetime
-    hours_to_departure: float  # 0.0 to 72.0
-    duration_min: int
-    price_as: float
-    ors_rating: int
-    seats_available: int
-    seats_capacity: int
+# -----------------------------------------------------------------------------
+# Data Loading & Rate-Limited API Client
+# -----------------------------------------------------------------------------
+@st.cache_resource
+def load_airports(filepath: str = "airports.json") -> Tuple[Dict[str, Any], Dict[int, str]]:
+    """Load airports.json once into memory without re-serializing on every rerun."""
+    if not os.path.exists(filepath):
+        return {}, {}
 
-    @property
-    def avail_pct(self) -> float:
-        if self.seats_capacity <= 0:
-            return 0.0
-        return round((self.seats_available / self.seats_capacity) * 100.0, 1)
+    with open(filepath, "r", encoding="utf-8") as f:
+        iata_map: Dict[str, Any] = json.load(f)
+
+    id_to_iata: Dict[int, str] = {}
+    for iata, info in iata_map.items():
+        if isinstance(info, dict) and "id" in info:
+            id_to_iata[int(info["id"])] = iata.upper()
+
+    return iata_map, id_to_iata
 
 
-@dataclass
-class RouteSummaryMetrics:
-    route_str: str
-    origin: str
-    destination: str
-    own_options_count: int
-    comp_options_count: int
-    # Price comparison
-    own_min_price: Optional[float]
-    comp_min_price: Optional[float]
-    price_diff_as: Optional[float]       # Negative = we are cheaper
-    price_diff_pct: Optional[float]
-    own_avg_price: Optional[float]
-    comp_avg_price: Optional[float]
-    # Travel time comparison
-    own_min_time_min: Optional[int]
-    comp_min_time_min: Optional[int]
-    time_diff_min: Optional[int]         # Negative = we are faster
-    # ORS & share
-    own_best_ors: Optional[int]
-    comp_best_ors: Optional[int]
-    own_flight_share_pct: float
-    # Improved availability metrics (replacing raw 72h max)
-    avail_0_24h_min: Optional[float]     # Tightest imminent availability
-    avail_0_24h_avg: Optional[float]     # Average imminent availability
-    avail_24_48h_avg: Optional[float]
-    avail_48_72h_avg: Optional[float]
-    weighted_avail_pct: Optional[float]  # 60% (0-24h) + 30% (24-48h) + 10% (48-72h)
-    fill_velocity_pct: Optional[float]   # (48-72h avg) - (0-24h avg): higher = strong late fill
-    comp_0_24h_avg: Optional[float]
-    # Decision signal & full report
-    action_signal: str
-    markdown_report: str
-
-
-# --- HELPER FORMATTING ---
-def fmt_duration(minutes: Optional[int]) -> str:
-    if minutes is None:
-        return "—"
-    sign = "-" if minutes < 0 else ""
-    m = abs(int(minutes))
-    return f"{sign}{m // 60}h {m % 60:02d}m"
-
-
-def fmt_delta_duration(minutes: Optional[int]) -> str:
-    if minutes is None:
-        return "—"
-    if minutes == 0:
-        return "0m (Tie)"
-    sign = "+" if minutes > 0 else "-"
-    m = abs(int(minutes))
-    if m < 60:
-        return f"{sign}{m}m"
-    return f"{sign}{m // 60}h {m % 60:02d}m"
-
-
-def fmt_delta_price(diff_as: Optional[float], diff_pct: Optional[float]) -> str:
-    if diff_as is None or diff_pct is None:
-        return "—"
-    sign = "+" if diff_as > 0 else ""
-    return f"{sign}{diff_as:,.0f} AS$ ({sign}{diff_pct:.1f}%)"
-
-
-def validate_route_token(token: str) -> Optional[Tuple[str, str]]:
-    """Validates and normalizes strings like 'SYD-LHR' or 'hkg/tpe' into ('SYD', 'LHR')."""
-    cleaned = token.strip().upper().replace("/", "-").replace(" ", "")
-    m = re.match(r"^([A-Z]{3})-([A-Z]{3})$", cleaned)
-    if not m:
-        return None
-    orig, dest = m.group(1), m.group(2)
-    if orig == dest:
-        return None
-    return orig, dest
-
-
-# --- API / DATA FETCHING LAYER ---
-@st.cache_data(ttl=180, show_spinner=False)
-def fetch_airports_lookup(base_url: str, api_key: str) -> Dict[str, int]:
-    """Resolves IATA code -> AirlineSim airport ID via /api/v2/airports."""
-    headers = {"X-Api-Key": api_key.strip(), "Accept": "application/json"}
-    mapping: Dict[str, int] = {}
-    page = 0
-    total_pages = 1
-    while page < total_pages:
-        resp = requests.get(
-            f"{base_url.rstrip('/')}/api/v2/airports",
-            headers=headers,
-            params={"page": page, "pageSize": 500},
-            timeout=20,
+def get_api_key() -> str:
+    """Retrieve AIRLINESIM_TOKEN from Streamlit secrets."""
+    try:
+        token = st.secrets["AIRLINESIM_TOKEN"]
+        if not token or not str(token).strip():
+            raise ValueError("Empty token")
+        return str(token).strip()
+    except Exception:
+        st.error(
+            "Missing or empty `AIRLINESIM_TOKEN` in Streamlit Secrets. "
+            "Open **App Settings → Secrets** and add:\n\n"
+            '```toml\nAIRLINESIM_TOKEN = "your_token_here"\n```'
         )
-        resp.raise_for_status()
-        payload = resp.json()
-        for ap in payload.get("data", []):
-            code = str(ap.get("iataCode", "")).upper()
-            if code and "id" in ap:
-                mapping[code] = int(ap["id"])
-        total_pages = int((payload.get("pagination") or {}).get("pages", 1))
-        page += 1
-        if page > 20:
-            break
-    return mapping
+        st.stop()
 
 
-@st.cache_data(ttl=120, show_spinner=False)
-def fetch_route_trips(
-    base_url: str,
-    api_key: str,
+def enforce_rate_limit(status_placeholder) -> None:
+    """
+    Enforce a strict sliding-window rate limit of 5 requests per 60 seconds.
+    Stores timestamps in st.session_state so limits persist across reruns.
+    """
+    if "api_call_timestamps" not in st.session_state:
+        st.session_state["api_call_timestamps"] = []
+
+    now = time.time()
+    st.session_state["api_call_timestamps"] = [
+        ts for ts in st.session_state["api_call_timestamps"]
+        if now - ts < RATE_LIMIT_WINDOW_SEC
+    ]
+
+    if len(st.session_state["api_call_timestamps"]) >= RATE_LIMIT_MAX_CALLS:
+        oldest_ts = min(st.session_state["api_call_timestamps"])
+        wait_seconds = (oldest_ts + RATE_LIMIT_WINDOW_SEC) - now + 0.3
+
+        if wait_seconds > 0:
+            progress_bar = status_placeholder.progress(
+                0.0, text=f"⏳ Rate limit reached (5/min). Waiting {wait_seconds:.1f}s..."
+            )
+            start_wait = time.time()
+            while True:
+                elapsed = time.time() - start_wait
+                remaining = max(0.0, wait_seconds - elapsed)
+                if remaining <= 0:
+                    break
+                pct = min(1.0, elapsed / wait_seconds)
+                progress_bar.progress(
+                    pct,
+                    text=f"⏳ Rate limit protection: waiting {remaining:.1f}s before next API call...",
+                )
+                time.sleep(min(0.25, remaining))
+            progress_bar.empty()
+
+        now = time.time()
+        st.session_state["api_call_timestamps"] = [
+            ts for ts in st.session_state["api_call_timestamps"]
+            if now - ts < RATE_LIMIT_WINDOW_SEC
+        ]
+
+    st.session_state["api_call_timestamps"].append(time.time())
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_http_get(url: str, params_tuple: Tuple[Tuple[str, Any], ...], _api_key: str) -> Dict[str, Any]:
+    """
+    Cached HTTP GET call. Leading underscore on `_api_key` tells Streamlit
+    not to hash the secret string while keeping it out of logs.
+    """
+    headers = {
+        "X-Api-Key": _api_key,
+        "Accept": "application/json",
+        "User-Agent": "AuroraAirHK-TransferAnalyzer/1.0",
+    }
+    params = dict(params_tuple)
+    # (5s connect timeout, 15s read timeout) prevents infinite hangs
+    resp = requests.get(url, headers=headers, params=params, timeout=(5, 15))
+    resp.raise_for_status()
+    return resp.json()
+
+
+def fetch_trips_page(
     origin_id: int,
     destination_id: int,
-    own_carrier_code: str,
-) -> List[ItineraryOption]:
-    """
-    Queries GET /api/v2/distribution-system/trips for a specific (origin, destination) pair
-    across the 72-hour booking window and parses all itineraries into ItineraryOption objects.
-    """
-    headers = {"X-Api-Key": api_key.strip(), "Accept": "application/json"}
-    url = f"{base_url.rstrip('/')}/api/v2/distribution-system/trips"
-    resp = requests.get(
-        url,
-        headers=headers,
-        params={"origin": origin_id, "destination": destination_id},
-        timeout=20,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
+    service_class: str,
+    max_stops: int,
+    use_ground_network: bool,
+    match_inbound_carrier: bool,
+    capacity: int,
+    page: int,
+    page_size: int,
+    api_key: str,
+    status_placeholder,
+) -> Dict[str, Any]:
+    """Checks local session cache first; on cache miss, enforces 5/min limit before GET."""
+    params = {
+        "originId": origin_id,
+        "destinationId": destination_id,
+        "serviceClass": service_class,
+        "searchType": "ONEWAY",
+        "capacity": capacity,
+        "maxStops": max_stops,
+        "useGroundNetwork": str(use_ground_network).lower(),
+        "matchInboundCarrier": str(match_inbound_carrier).lower(),
+        "page": page,
+        "pageSize": page_size,
+    }
+    params_tuple = tuple(sorted(params.items()))
 
-    now_utc = datetime.now(timezone.utc)
-    options: List[ItineraryOption] = []
+    if "fetched_cache_keys" not in st.session_state:
+        st.session_state["fetched_cache_keys"] = set()
 
-    # Build included carrier lookup if present
-    carrier_names: Dict[str, str] = {}
-    for inc in payload.get("included", []):
-        if inc.get("_template") == "/api/v2/enterprises/{id}":
-            for cid, cobj in inc.get("resources", {}).items():
-                carrier_names[str(cid)] = str(cobj.get("name", cobj.get("code", cid)))
+    if params_tuple not in st.session_state["fetched_cache_keys"]:
+        enforce_rate_limit(status_placeholder)
+        st.session_state["fetched_cache_keys"].add(params_tuple)
 
-    for trip in payload.get("data", []):
-        legs = trip.get("legs") or trip.get("segments") or []
-        if not legs:
+    return _cached_http_get(API_BASE_URL, params_tuple, api_key)
+
+
+# -----------------------------------------------------------------------------
+# Response Parsing & Sideloaded Resource Resolution
+# -----------------------------------------------------------------------------
+def parse_included_resources(included_list: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    lookup: Dict[str, Dict[str, Any]] = {
+        "enterprises": {},
+        "airports": {},
+        "flights": {},
+        "aircraft": {},
+        "alliances": {},
+    }
+
+    for block in included_list or []:
+        template = block.get("_template", "")
+        resources = block.get("resources", {})
+        if "enterprises" in template:
+            lookup["enterprises"].update(resources)
+        elif "airports" in template:
+            lookup["airports"].update(resources)
+        elif "flights" in template:
+            lookup["flights"].update(resources)
+        elif "aircraft-types" in template:
+            lookup["aircraft"].update(resources)
+        elif "alliances" in template:
+            lookup["alliances"].update(resources)
+
+    return lookup
+
+
+def parse_iso_dt(dt_str: Optional[str]) -> Optional[datetime]:
+    if not dt_str:
+        return None
+    return datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+
+
+def format_minutes(total_minutes: float) -> str:
+    mins = int(round(total_minutes))
+    hours, rem = divmod(mins, 60)
+    return f"{hours}h {rem:02d}m" if hours > 0 else f"{rem}m"
+
+
+def parse_trips_response(
+    raw_json: Dict[str, Any],
+    sector_label: str,
+    service_class: str,
+    id_to_iata: Dict[int, str],
+    my_carrier_id: int,
+) -> List[Dict[str, Any]]:
+    included = parse_included_resources(raw_json.get("included", []))
+    enterprises = included["enterprises"]
+    airports = included["airports"]
+    flights = included["flights"]
+    aircraft = included["aircraft"]
+    alliances = included["alliances"]
+
+    def resolve_airport(airport_id: int) -> str:
+        ap_obj = airports.get(str(airport_id))
+        if ap_obj and ap_obj.get("iataCode"):
+            return ap_obj["iataCode"]
+        return id_to_iata.get(airport_id, f"ID:{airport_id}")
+
+    def resolve_carrier(carrier_id: int) -> Tuple[str, str, str]:
+        ent = enterprises.get(str(carrier_id), {})
+        code = ent.get("code", f"#{carrier_id}")
+        name = ent.get("name", f"Enterprise {carrier_id}")
+        alliance_obj = ent.get("alliance")
+        alliance_name = ""
+        if isinstance(alliance_obj, dict) and alliance_obj.get("id"):
+            al_id = str(alliance_obj["id"])
+            alliance_name = alliances.get(al_id, {}).get("name", f"Alliance {al_id}")
+        return code, name, alliance_name
+
+    rows: List[Dict[str, Any]] = []
+    my_alliance_name = resolve_carrier(my_carrier_id)[2]
+
+    for trip in raw_json.get("data", []):
+        itineraries = trip.get("itineraries", [])
+        if not itineraries:
             continue
 
-        first_leg = legs[0]
-        carrier_obj = trip.get("validatingCarrier") or first_leg.get("carrier") or {}
-        c_code = str(
-            trip.get("carrierCode")
-            or first_leg.get("carrierCode")
-            or carrier_obj.get("code")
-            or "UNK"
-        ).upper()
-        c_id = str(carrier_obj.get("id", ""))
-        c_name = carrier_names.get(c_id, c_code)
+        all_segments: List[Dict[str, Any]] = []
+        itin_carrier_ids: List[int] = []
+        for itin in itineraries:
+            c_id = itin.get("carrier", {}).get("id")
+            if c_id is not None:
+                itin_carrier_ids.append(int(c_id))
+            for seg in itin.get("segments", []):
+                all_segments.append(seg)
 
-        dep_raw = trip.get("departure") or first_leg.get("departure")
-        if not dep_raw:
-            continue
-        dep_dt = datetime.fromisoformat(str(dep_raw).replace("Z", "+00:00"))
-        hrs_ahead = (dep_dt - now_utc).total_seconds() / 3600.0
-        if hrs_ahead < -0.5 or hrs_ahead > 72.5:
+        if not all_segments:
             continue
 
-        dur_obj = trip.get("travelTime") or trip.get("duration") or {}
-        dur_min = int(dur_obj.get("value", 0)) if isinstance(dur_obj, dict) else int(dur_obj or 0)
+        leg_codes: List[str] = []
+        leg_carriers: List[str] = []
+        leg_carrier_ids: List[int] = []
+        leg_aircraft: List[str] = []
+        via_airports: List[str] = []
+        layover_mins_list: List[float] = []
+        route_nodes: List[str] = [resolve_airport(all_segments[0]["origin"]["id"])]
 
-        price_obj = trip.get("price") or trip.get("fare") or {}
-        if isinstance(price_obj, dict):
-            price_as = float(price_obj.get("millesimal", 0)) / 1000.0
+        for idx, seg in enumerate(all_segments):
+            dest_iata = resolve_airport(seg["destination"]["id"])
+            route_nodes.append(dest_iata)
+            if idx < len(all_segments) - 1:
+                via_airports.append(dest_iata)
+                arr_dt = parse_iso_dt(seg.get("arrival"))
+                next_dep_dt = parse_iso_dt(all_segments[idx + 1].get("departure"))
+                if arr_dt and next_dep_dt:
+                    layover_mins_list.append((next_dep_dt - arr_dt).total_seconds() / 60.0)
+
+            flight_id = str(seg.get("flight", {}).get("id", ""))
+            flight_info = flights.get(flight_id, {})
+            flight_code = flight_info.get("code", f"FLT {flight_id}")
+            leg_codes.append(flight_code)
+
+            seg_carrier_id = flight_info.get("carrier", {}).get("id")
+            if seg_carrier_id is None and itin_carrier_ids:
+                seg_carrier_id = itin_carrier_ids[min(idx, len(itin_carrier_ids) - 1)]
+
+            if seg_carrier_id is not None:
+                seg_carrier_id = int(seg_carrier_id)
+                leg_carrier_ids.append(seg_carrier_id)
+                c_code, _, _ = resolve_carrier(seg_carrier_id)
+                leg_carriers.append(c_code)
+
+            equip_id = str(flight_info.get("equipment", {}).get("id", ""))
+            equip_info = aircraft.get(equip_id, {})
+            leg_aircraft.append(equip_info.get("code", equip_id))
+
+        stops = max(0, len(all_segments) - 1)
+        unique_carrier_ids = list(dict.fromkeys(leg_carrier_ids or itin_carrier_ids))
+        primary_carrier_id = unique_carrier_ids[0] if unique_carrier_ids else -1
+        primary_code, primary_name, primary_alliance = resolve_carrier(primary_carrier_id)
+
+        if unique_carrier_ids and all(cid == my_carrier_id for cid in unique_carrier_ids):
+            operator_group = "My Airline (Online)"
+        elif my_carrier_id in unique_carrier_ids:
+            operator_group = "My Airline + Interline"
+        elif my_alliance_name and primary_alliance == my_alliance_name:
+            operator_group = f"Alliance ({my_alliance_name})"
         else:
-            price_as = float(price_obj or 0.0)
+            operator_group = "Competitor"
 
-        ors = int(trip.get("rating") or trip.get("ors") or 0)
-        avail = int(trip.get("availableSeats") or trip.get("seatsAvailable") or 0)
-        cap = int(trip.get("capacity") or trip.get("totalSeats") or max(avail, 1))
-        flt_nums = " / ".join(
-            f"{l.get('carrierCode', c_code)}{l.get('flightNumber', '')}" for l in legs
+        elapsed_sec = trip.get("elapsedJourneyTime", {}).get("value", 0)
+        total_duration_min = elapsed_sec / 60.0
+        millesimal = trip.get("totalPrice", {}).get("millesimal", 0)
+        price = millesimal / 1000.0
+        availability = trip.get("availability", 0)
+
+        dep_dt = parse_iso_dt(all_segments[0].get("departure"))
+        arr_dt = parse_iso_dt(all_segments[-1].get("arrival"))
+
+        total_layover_min = sum(layover_mins_list) if layover_mins_list else 0.0
+        layover_str = (
+            " + ".join(format_minutes(m) for m in layover_mins_list)
+            if layover_mins_list
+            else "Direct"
         )
 
-        options.append(
-            ItineraryOption(
-                carrier_code=c_code,
-                carrier_name=c_name,
-                is_own=(c_code == own_carrier_code.upper()),
-                flight_numbers=flt_nums,
-                stops=max(0, len(legs) - 1),
-                departure_utc=dep_dt,
-                hours_to_departure=max(0.0, hrs_ahead),
-                duration_min=dur_min,
-                price_as=price_as,
-                ors_rating=ors,
-                seats_available=avail,
-                seats_capacity=cap,
-            )
+        carrier_display = (
+            f"{primary_code} ({primary_name})"
+            if len(unique_carrier_ids) <= 1
+            else " / ".join(dict.fromkeys(leg_carriers))
         )
 
-    return options
+        rows.append(
+            {
+                "Sector": sector_label,
+                "Class": service_class,
+                "Group": operator_group,
+                "Carrier": carrier_display,
+                "Carrier Code": primary_code,
+                "Routing": " → ".join(route_nodes),
+                "Via": ", ".join(via_airports) if via_airports else "Non-stop",
+                "Stops": stops,
+                "Flights": " / ".join(leg_codes),
+                "Aircraft": " / ".join(leg_aircraft),
+                "Departure (UTC)": dep_dt.strftime("%Y-%m-%d %H:%M") if dep_dt else "",
+                "Arrival (UTC)": arr_dt.strftime("%Y-%m-%d %H:%M") if arr_dt else "",
+                "Total Duration": format_minutes(total_duration_min),
+                "Duration (min)": round(total_duration_min, 1),
+                "Transfer Time": layover_str,
+                "Transfer (min)": round(total_layover_min, 1),
+                "Price (AS$)": price,
+                "Seats Avail": availability,
+                "Booking Codes": "/".join(s.get("bookingCode", "") for s in all_segments),
+            }
+        )
+
+    return rows
 
 
-def generate_demo_options(
-    origin: str, destination: str, own_carrier_code: str
-) -> List[ItineraryOption]:
-    """Deterministic realistic 72h sample options when testing without a live API key."""
-    import random
+def parse_sector_inputs(raw_text: str, iata_map: Dict[str, Any]) -> Tuple[List[Tuple[str, str, int, int]], List[str]]:
+    tokens = [t.strip().upper() for t in re.split(r"[\s,;]+", raw_text) if t.strip()]
+    valid_sectors: List[Tuple[str, str, int, int]] = []
+    errors: List[str] = []
+    seen = set()
 
-    rng = random.Random(f"{origin}-{destination}")
-    now_utc = datetime.now(timezone.utc)
-    base_dur = rng.randint(110, 820)
-    base_price = round(base_dur * rng.uniform(1.35, 1.85), 0)
-    cap_own = 280 if base_dur > 360 else 180
-    cap_comp = 260 if base_dur > 360 else 180
+    for token in tokens:
+        if "-" not in token:
+            errors.append(f"Invalid format `{token}` (expected `ORG-DST`, e.g., `HKG-TPE`).")
+            continue
+        parts = token.split("-")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            errors.append(f"Invalid format `{token}`.")
+            continue
 
-    competitors = [
-        ("CX", "Cathay Pacific"),
-        ("SQ", "Singapore Airlines"),
-        ("QF", "Qantas"),
-        ("BA", "British Airways"),
-    ]
-    comp_code, comp_name = rng.choice(competitors)
-    comp2_code, comp2_name = rng.choice([c for c in competitors if c[0] != comp_code])
+        orig, dest = parts[0], parts[1]
+        if orig not in iata_map:
+            errors.append(f"Unknown origin IATA code `{orig}` in `{token}`.")
+            continue
+        if dest not in iata_map:
+            errors.append(f"Unknown destination IATA code `{dest}` in `{token}`.")
+            continue
+        if orig == dest:
+            errors.append(f"Origin and destination cannot be identical (`{token}`).")
+            continue
 
-    opts: List[ItineraryOption] = []
-    # Generate flights across 0-24h, 24-48h, 48-72h
-    for day_offset in range(3):
-        for wave_hr in (9, 21):
-            hrs = day_offset * 24 + wave_hr
-            if hrs > 72:
-                continue
-            dep_dt = now_utc + pd.Timedelta(hours=hrs)
+        if (orig, dest) not in seen:
+            seen.add((orig, dest))
+            valid_sectors.append((orig, dest, int(iata_map[orig]["id"]), int(iata_map[dest]["id"])))
 
-            # Progressive AirlineSim booking curve: tight at 0-24h, open at 48-72h
-            if hrs < 24:
-                own_avail = rng.randint(2, int(cap_own * 0.22))
-                comp_avail = rng.randint(5, int(cap_comp * 0.30))
-            elif hrs < 48:
-                own_avail = rng.randint(int(cap_own * 0.25), int(cap_own * 0.58))
-                comp_avail = rng.randint(int(cap_comp * 0.30), int(cap_comp * 0.65))
-            else:
-                own_avail = rng.randint(int(cap_own * 0.72), int(cap_own * 0.96))
-                comp_avail = rng.randint(int(cap_comp * 0.75), int(cap_comp * 0.98))
-
-            # Own flight
-            opts.append(
-                ItineraryOption(
-                    carrier_code=own_carrier_code,
-                    carrier_name="Aurora Air HK",
-                    is_own=True,
-                    flight_numbers=f"{own_carrier_code}{rng.randint(100, 899)}",
-                    stops=0 if base_dur < 500 else 1,
-                    departure_utc=dep_dt,
-                    hours_to_departure=float(hrs),
-                    duration_min=base_dur,
-                    price_as=base_price + rng.choice([-45, -20, 0, 35]),
-                    ors_rating=rng.randint(76, 94),
-                    seats_available=own_avail,
-                    seats_capacity=cap_own,
-                )
-            )
-            # Competitor 1
-            opts.append(
-                ItineraryOption(
-                    carrier_code=comp_code,
-                    carrier_name=comp_name,
-                    is_own=False,
-                    flight_numbers=f"{comp_code}{rng.randint(100, 899)}",
-                    stops=0 if base_dur < 520 else 1,
-                    departure_utc=dep_dt + pd.Timedelta(minutes=35),
-                    hours_to_departure=float(hrs) + 0.58,
-                    duration_min=base_dur + rng.choice([-25, 10, 45, 95]),
-                    price_as=base_price + rng.choice([-15, 25, 60, 110]),
-                    ors_rating=rng.randint(72, 95),
-                    seats_available=comp_avail,
-                    seats_capacity=cap_comp,
-                )
-            )
-            # Competitor 2 (1-stop)
-            if wave_hr == 9:
-                opts.append(
-                    ItineraryOption(
-                        carrier_code=comp2_code,
-                        carrier_name=comp2_name,
-                        is_own=False,
-                        flight_numbers=f"{comp2_code}{rng.randint(100, 499)} / {comp2_code}{rng.randint(500, 899)}",
-                        stops=1,
-                        departure_utc=dep_dt + pd.Timedelta(hours=1),
-                        hours_to_departure=float(hrs) + 1.0,
-                        duration_min=base_dur + rng.randint(85, 165),
-                        price_as=round(base_price * 0.92, 0),
-                        ors_rating=rng.randint(58, 78),
-                        seats_available=rng.randint(int(cap_comp * 0.35), int(cap_comp * 0.85)),
-                        seats_capacity=cap_comp,
-                    )
-                )
-
-    return opts
+    return valid_sectors, errors
 
 
-# --- ROUTE ANALYSIS & MARKDOWN REPORT GENERATOR ---
-def analyze_single_route(
-    origin: str,
-    destination: str,
-    options: List[ItineraryOption],
-) -> RouteSummaryMetrics:
-    """
-    Analyzes a single (origin, destination) pair, computes time-bucketed availability
-    (0-24h, 24-48h, 48-72h), competitive deltas, strategic signal, and Markdown report.
-    """
-    route_str = f"{origin}-{destination}"
-    own_opts = [o for o in options if o.is_own]
-    comp_opts = [o for o in options if not o.is_own]
+# -----------------------------------------------------------------------------
+# Main Streamlit Application UI
+# -----------------------------------------------------------------------------
+def main():
+    st.title("✈️ AirlineSim Transfer & Connection Analyzer")
+    st.caption("Paine Server • Batch O&D Transfer Benchmarking with 5-Query/Min Rate Protection")
 
-    # Price metrics
-    own_min_price = min((o.price_as for o in own_opts), default=None)
-    comp_min_price = min((o.price_as for o in comp_opts), default=None)
-    own_avg_price = (
-        round(sum(o.price_as for o in own_opts) / len(own_opts), 1) if own_opts else None
-    )
-    comp_avg_price = (
-        round(sum(o.price_as for o in comp_opts) / len(comp_opts), 1) if comp_opts else None
-    )
+    iata_map, id_to_iata = load_airports("airports.json")
+    if not iata_map:
+        st.error("`airports.json` was not found or is empty in the repository root.")
+        st.stop()
 
-    price_diff_as: Optional[float] = None
-    price_diff_pct: Optional[float] = None
-    if own_min_price is not None and comp_min_price is not None and comp_min_price > 0:
-        price_diff_as = round(own_min_price - comp_min_price, 1)
-        price_diff_pct = round((price_diff_as / comp_min_price) * 100.0, 1)
+    api_key = get_api_key()
 
-    # Duration metrics
-    own_min_time = min((o.duration_min for o in own_opts), default=None)
-    comp_min_time = min((o.duration_min for o in comp_opts), default=None)
-    time_diff_min = (
-        (own_min_time - comp_min_time)
-        if (own_min_time is not None and comp_min_time is not None)
-        else None
-    )
+    # -------------------------------------------------------------------------
+    # Sidebar: Query Parameters & Airline Settings
+    # -------------------------------------------------------------------------
+    with st.sidebar:
+        st.header("⚙️ Query Parameters")
 
-    # ORS & share
-    own_best_ors = max((o.ors_rating for o in own_opts), default=None)
-    comp_best_ors = max((o.ors_rating for o in comp_opts), default=None)
-    total_opts = len(options)
-    own_share = round((len(own_opts) / total_opts) * 100.0, 1) if total_opts > 0 else 0.0
+        my_carrier_id = st.number_input(
+            "Your Airline Enterprise ID",
+            min_value=1,
+            value=DEFAULT_MY_CARRIER_ID,
+            step=1,
+            help="Enterprise ID used to highlight your own online/interline connections (default: 3313).",
+        )
 
-    # Time-Bucketed Availability (0-24h, 24-48h, 48-72h)
-    def bucket_stats(items: List[ItineraryOption], h_start: float, h_end: float) -> Tuple[Optional[float], Optional[float]]:
-        sub = [o.avail_pct for o in items if h_start <= o.hours_to_departure < h_end]
-        if not sub:
-            return None, None
-        return round(min(sub), 1), round(sum(sub) / len(sub), 1)
+        st.subheader("Routing & Transfer Rules")
+        max_stops = st.selectbox(
+            "maxStops",
+            options=[0, 1, 2, 3],
+            index=1,
+        )
 
-    own_0_24_min, own_0_24_avg = bucket_stats(own_opts, 0.0, 24.0)
-    _, own_24_48_avg = bucket_stats(own_opts, 24.0, 48.0)
-    _, own_48_72_avg = bucket_stats(own_opts, 48.0, 72.1)
-    _, comp_0_24_avg = bucket_stats(comp_opts, 0.0, 24.0)
+        use_ground_network = st.toggle(
+            "useGroundNetwork",
+            value=True,
+        )
 
-    # Time-Weighted Availability Index (60% imminent 0-24h, 30% 24-48h, 10% 48-72h)
-    weighted_parts = []
-    if own_0_24_avg is not None:
-        weighted_parts.append((0.60, own_0_24_avg))
-    if own_24_48_avg is not None:
-        weighted_parts.append((0.30, own_24_48_avg))
-    if own_48_72_avg is not None:
-        weighted_parts.append((0.10, own_48_72_avg))
+        match_inbound_carrier = st.toggle(
+            "matchInboundCarrier",
+            value=False,
+        )
 
-    weighted_avail: Optional[float] = None
-    if weighted_parts:
-        w_sum = sum(w for w, _ in weighted_parts)
-        weighted_avail = round(sum(w * v for w, v in weighted_parts) / w_sum, 1)
+        min_capacity = st.number_input(
+            "Minimum Capacity (seats)",
+            min_value=0,
+            max_value=500,
+            value=0,
+            step=1,
+        )
 
-    # Booking Curve Velocity: drop in available seats from 48-72h window to 0-24h window
-    fill_velocity: Optional[float] = None
-    if own_48_72_avg is not None and own_0_24_avg is not None:
-        fill_velocity = round(own_48_72_avg - own_0_24_avg, 1)
+        st.subheader("Pagination & Quota")
+        page_size = st.selectbox("Page Size", options=[25, 50, 100], index=1)
+        max_pages = st.number_input(
+            "Max Pages per Query",
+            min_value=1,
+            max_value=5,
+            value=1,
+            help="Each extra page counts as an additional API request toward the 5/min limit.",
+        )
 
-    # Strategic Decision Signal
-    if not own_opts:
-        signal = "⚪ No Own Service (White-Space Opportunity)"
-    elif own_0_24_min is not None and own_0_24_min <= 12.0 and (price_diff_as is not None and price_diff_as < 0):
-        signal = "🟢 Yield Upside: Near-term flights tight & priced below rivals — test +5–8% fare hike"
-    elif own_0_24_avg is not None and own_0_24_avg >= 55.0 and (price_diff_as is not None and price_diff_as > 0):
-        signal = "🔴 Soft Imminent Loads & Overpriced — consider fare cut or connection retiming"
-    elif time_diff_min is not None and time_diff_min >= 60:
-        signal = "🟠 Schedule / Connection Penalty — rivals are significantly faster on total elapsed time"
-    elif own_best_ors is not None and comp_best_ors is not None and own_best_ors > comp_best_ors:
-        signal = "🔵 ORS Leader — top booking priority; monitor 0–24h spill for upgauging"
+        st.divider()
+        st.subheader("🛡️ Rate-Limit Monitor")
+        now = time.time()
+        recent_calls = [
+            ts for ts in st.session_state.get("api_call_timestamps", [])
+            if now - ts < RATE_LIMIT_WINDOW_SEC
+        ]
+        remaining_quota = max(0, RATE_LIMIT_MAX_CALLS - len(recent_calls))
+        st.metric(
+            label="Available Burst Quota (60s window)",
+            value=f"{remaining_quota} / {RATE_LIMIT_MAX_CALLS} calls",
+        )
+        if recent_calls:
+            reset_in = max(0.0, (min(recent_calls) + RATE_LIMIT_WINDOW_SEC) - now)
+            st.caption(f"Oldest call expires in **{reset_in:.1f}s**")
+
+    # -------------------------------------------------------------------------
+    # Main Input Panel: Multi-Sector Input & Service Class Checkboxes
+    # -------------------------------------------------------------------------
+    col_input, col_classes = st.columns([2.2, 1.3])
+
+    with col_input:
+        sector_text = st.text_area(
+            "Enter O&D Sectors (comma, space, or newline separated)",
+            value="HKG-TPE",
+            height=90,
+            placeholder="e.g. SYD-LHR, HKG-TPE, NRT-CDG",
+        )
+
+    with col_classes:
+        st.markdown("**Service Classes (1 query per class/sector)**")
+        c1, c2, c3 = st.columns(3)
+        chk_y = c1.checkbox("Economy (Y)", value=True)
+        chk_c = c2.checkbox("Business (C)", value=True)
+        chk_f = c3.checkbox("First (F)", value=True)
+
+        selected_classes: List[str] = []
+        if chk_y:
+            selected_classes.append("Y")
+        if chk_c:
+            selected_classes.append("C")
+        if chk_f:
+            selected_classes.append("F")
+
+    valid_sectors, parse_errors = parse_sector_inputs(sector_text, iata_map)
+    for err in parse_errors:
+        st.warning(err)
+
+    total_planned_queries = len(valid_sectors) * len(selected_classes) * int(max_pages)
+    est_batches = (total_planned_queries - 1) // RATE_LIMIT_MAX_CALLS if total_planned_queries > 0 else 0
+    est_wait_sec = est_batches * 60
+
+    if total_planned_queries > 0:
+        eta_note = f" (~{est_wait_sec}s cooldown if uncached)" if est_wait_sec > 0 else " (fits in 1 burst)"
+        st.info(
+            f"**Planned Workload:** {len(valid_sectors)} sector(s) × {len(selected_classes)} class(es) "
+            f"× {max_pages} page(s) = **{total_planned_queries} API query(ies)**{eta_note}."
+        )
     else:
-        signal = "🟡 Competitive Parity — monitor 0–24h fill velocity"
+        st.warning("Enter at least one valid sector and select at least one service class.")
 
-    # Build Detailed Markdown Report
-    md_lines = [
-        f"### Route Analysis Report: `{route_str}`",
-        f"- **Strategic Signal:** {signal}",
-        f"- **Market Presence (72h Window):** {len(own_opts)} own itineraries vs. {len(comp_opts)} competitor itineraries ({own_share:.1f}% frequency share)",
-        "",
-        "#### 1. Fare & Travel Time Competitiveness",
-        "| Metric | Own Best / Avg | Competitor Best / Avg | Competitive Delta |",
-        "| :--- | :---: | :---: | :---: |",
-        f"| **Lowest Fare** | {f'{own_min_price:,.0f} AS$' if own_min_price is not None else '—'} | {f'{comp_min_price:,.0f} AS$' if comp_min_price is not None else '—'} | **{fmt_delta_price(price_diff_as, price_diff_pct)}** |",
-        f"| **Average Fare** | {f'{own_avg_price:,.0f} AS$' if own_avg_price is not None else '—'} | {f'{comp_avg_price:,.0f} AS$' if comp_avg_price is not None else '—'} | {fmt_delta_price(round(own_avg_price - comp_avg_price, 1) if (own_avg_price and comp_avg_price) else None, round(((own_avg_price - comp_avg_price) / comp_avg_price) * 100, 1) if (own_avg_price and comp_avg_price) else None)} |",
-        f"| **Fastest Travel Time** | {fmt_duration(own_min_time)} | {fmt_duration(comp_min_time)} | **{fmt_delta_duration(time_diff_min)}** |",
-        f"| **Best ORS Rating** | {own_best_ors if own_best_ors is not None else '—'} | {comp_best_ors if comp_best_ors is not None else '—'} | {f'{own_best_ors - comp_best_ors:+d} pts' if (own_best_ors is not None and comp_best_ors is not None) else '—'} |",
-        "",
-        "#### 2. Horizon-Segmented Availability & Booking Curve (0–72h)",
-        "| Booking Horizon | Own Min Avail | Own Avg Avail | Competitor Avg Avail | Interpretation |",
-        "| :--- | :---: | :---: | :---: | :--- |",
-        f"| **0–24h (Imminent)** | **{f'{own_0_24_min:.1f}%' if own_0_24_min is not None else '—'}** | **{f'{own_0_24_avg:.1f}%' if own_0_24_avg is not None else '—'}** | {f'{comp_0_24_avg:.1f}%' if comp_0_24_avg is not None else '—'} | True departure-day load & spill pressure |",
-        f"| **24–48h (Mid-Window)** | — | {f'{own_24_48_avg:.1f}%' if own_24_48_avg is not None else '—'} | — | Active intermediate CRS booking runs |",
-        f"| **48–72h (Outer Window)** | — | {f'{own_48_72_avg:.1f}%' if own_48_72_avg is not None else '—'} | — | Early-window inventory (not yet saturated) |",
-        f"| **Time-Weighted Avail** | — | **{f'{weighted_avail:.1f}%' if weighted_avail is not None else '—'}** | — | 60% (0–24h) / 30% (24–48h) / 10% (48–72h) |",
-        f"| **Booking Curve Velocity** | — | **{f'+{fill_velocity:.1f} pts' if (fill_velocity is not None and fill_velocity >= 0) else (f'{fill_velocity:.1f} pts' if fill_velocity is not None else '—')}** | — | Seat absorption from 48–72h down to 0–24h |",
-        "",
-    ]
-
-    if comp_opts:
-        md_lines.append("#### 3. Top Competitor Benchmarks")
-        md_lines.append("| Carrier | Flights | Stops | Travel Time | Price | ORS | 0–24h Avail |")
-        md_lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
-        # Group best option per competitor carrier
-        by_comp: Dict[str, ItineraryOption] = {}
-        for c in comp_opts:
-            if c.carrier_code not in by_comp or c.ors_rating > by_comp[c.carrier_code].ors_rating:
-                by_comp[c.carrier_code] = c
-        for c_code, c in sorted(by_comp.items(), key=lambda x: x[1].ors_rating, reverse=True):
-            _, c_24_avg = bucket_stats([x for x in comp_opts if x.carrier_code == c_code], 0.0, 24.0)
-            md_lines.append(
-                f"| **{c.carrier_name} ({c_code})** | {c.flight_numbers} | {c.stops} | {fmt_duration(c.duration_min)} | {c.price_as:,.0f} AS$ | {c.ors_rating} | {f'{c_24_avg:.1f}%' if c_24_avg is not None else '—'} |"
-            )
-
-    return RouteSummaryMetrics(
-        route_str=route_str,
-        origin=origin,
-        destination=destination,
-        own_options_count=len(own_opts),
-        comp_options_count=len(comp_opts),
-        own_min_price=own_min_price,
-        comp_min_price=comp_min_price,
-        price_diff_as=price_diff_as,
-        price_diff_pct=price_diff_pct,
-        own_avg_price=own_avg_price,
-        comp_avg_price=comp_avg_price,
-        own_min_time_min=own_min_time,
-        comp_min_time_min=comp_min_time,
-        time_diff_min=time_diff_min,
-        own_best_ors=own_best_ors,
-        comp_best_ors=comp_best_ors,
-        own_flight_share_pct=own_share,
-        avail_0_24h_min=own_0_24_min,
-        avail_0_24h_avg=own_0_24_avg,
-        avail_24_48h_avg=own_24_48_avg,
-        avail_48_72h_avg=own_48_72_avg,
-        weighted_avail_pct=weighted_avail,
-        fill_velocity_pct=fill_velocity,
-        comp_0_24h_avg=comp_0_24_avg,
-        action_signal=signal,
-        markdown_report="\n".join(md_lines),
+    run_clicked = st.button(
+        "🚀 Run Transfer Analysis",
+        type="primary",
+        disabled=(total_planned_queries == 0),
+        use_container_width=True,
     )
 
+    # -------------------------------------------------------------------------
+    # Execution Loop with Live Progress & Timeout Protection
+    # -------------------------------------------------------------------------
+    if run_clicked and total_planned_queries > 0:
+        all_rows: List[Dict[str, Any]] = []
+        pagination_meta: List[Dict[str, Any]] = []
+        status_box = st.empty()
+        overall_progress = st.progress(0.0, text="Initializing API requests...")
 
-# --- SESSION STATE FOR ONE-BY-ONE ROUTE QUEUE ---
-if "route_queue" not in st.session_state:
-    st.session_state.route_queue = ["SYD-LHR", "MEL-MAN", "HKG-TPE"]
-
-
-# --- SIDEBAR: API & CARRIER CONFIG ---
-with st.sidebar:
-    st.header("🔌 AirlineSim Connection")
-    data_mode = st.radio(
-        "Data Source",
-        ("Live AirlineSim API", "Demo / Offline Simulation"),
-    )
-    api_base_url = st.text_input("Game World URL", value=DEFAULT_API_BASE)
-    api_key = st.text_input("X-Api-Key", type="password", value="")
-    own_carrier_code = st.text_input("Your Airline IATA Code", value="FA").strip().upper()
-
-    if st.button("🔄 Clear API Cache", use_container_width=True):
-        fetch_airports_lookup.clear()
-        fetch_route_trips.clear()
-        st.rerun()
-
-    st.markdown("---")
-    st.markdown(
-        "**Availability Methodology**\n"
-        "- **0–24h Min / Avg:** Imminent departure saturation\n"
-        "- **Time-Weighted Avail:** `60%` (0–24h) + `30%` (24–48h) + `10%` (48–72h)\n"
-        "- **Fill Velocity:** Seat absorption from 48–72h to 0–24h"
-    )
-
-
-# --- HEADER ---
-st.title("✈️ Aurora Air HK — Route & Competitor Analyzer")
-st.caption(
-    "Pair-by-Pair O&D Benchmarking, Imminent-Departure Availability Pressure & Decision Summaries"
-)
-st.markdown("---")
-
-
-# --- 1. ONE-BY-ONE ROUTE ENTRY ---
-st.subheader("1. Route Queue (Enter Routes One by One)")
-st.caption(
-    "Add specific directional routes as `ORIG-DEST` pairs (e.g., `SYD-LHR`, `MEL-MAN`, `HKG-TPE`). Each pair is analyzed individually without cross-expanding origins and destinations."
-)
-
-col_add_in, col_add_btn, col_clear_btn = st.columns([3, 1, 1])
-with col_add_in:
-    new_route_input = st.text_input(
-        "Add Route (ORIG-DEST)",
-        placeholder="e.g. SYD-LHR",
-        label_visibility="collapsed",
-        key="single_route_input",
-    )
-with col_add_btn:
-    if st.button("➕ Add Route", use_container_width=True):
-        parsed = validate_route_token(new_route_input)
-        if not parsed:
-            st.warning("Enter a valid 3-letter pair such as `SYD-LHR` or `HKG-TPE`.")
-        else:
-            formatted = f"{parsed[0]}-{parsed[1]}"
-            if formatted in st.session_state.route_queue:
-                st.info(f"`{formatted}` is already in the queue.")
-            else:
-                st.session_state.route_queue.append(formatted)
-                st.rerun()
-with col_clear_btn:
-    if st.button("🗑️ Clear All", use_container_width=True):
-        st.session_state.route_queue = []
-        st.rerun()
-
-# Display active route chips with individual remove buttons
-if not st.session_state.route_queue:
-    st.info("No routes in queue. Add an `ORIG-DEST` pair above to begin.")
-else:
-    chip_cols = st.columns(min(len(st.session_state.route_queue), 6))
-    for idx, r_str in enumerate(list(st.session_state.route_queue)):
-        with chip_cols[idx % len(chip_cols)]:
-            if st.button(f"❌ {r_str}", key=f"del_{r_str}_{idx}", use_container_width=True):
-                st.session_state.route_queue.remove(r_str)
-                st.rerun()
-
-st.markdown("---")
-
-
-# --- 2. EXECUTE PAIRWISE ANALYSIS ---
-if st.session_state.route_queue:
-    airport_id_map: Dict[str, int] = {}
-    api_ready = False
-
-    if data_mode == "Live AirlineSim API":
-        if not api_key.strip():
-            st.warning(
-                "Enter your **X-Api-Key** in the sidebar to query live Paine trips, or switch to **Demo / Offline Simulation** to preview the layout."
-            )
-        else:
-            try:
-                airport_id_map = fetch_airports_lookup(api_base_url, api_key)
-                api_ready = True
-            except Exception as exc:
-                st.error(f"Failed to load airport directory from API: {exc}")
-
-    if data_mode == "Demo / Offline Simulation" or api_ready:
-        summaries: List[RouteSummaryMetrics] = []
-        all_raw_options: Dict[str, List[ItineraryOption]] = {}
-
-        with st.spinner("Analyzing queued routes..."):
-            for r_str in st.session_state.route_queue:
-                orig, dest = r_str.split("-")
-                if data_mode == "Demo / Offline Simulation":
-                    opts = generate_demo_options(orig, dest, own_carrier_code)
-                else:
-                    orig_id = airport_id_map.get(orig)
-                    dest_id = airport_id_map.get(dest)
-                    if not orig_id or not dest_id:
-                        st.warning(f"Airport code not found for `{r_str}` — skipped.")
-                        continue
-                    opts = fetch_route_trips(
-                        api_base_url, api_key, orig_id, dest_id, own_carrier_code
+        query_index = 0
+        for orig, dest, orig_id, dest_id in valid_sectors:
+            sector_label = f"{orig}-{dest}"
+            for svc_class in selected_classes:
+                for page_num in range(int(max_pages)):
+                    query_index += 1
+                    overall_progress.progress(
+                        (query_index - 1) / total_planned_queries,
+                        text=f"Requesting {sector_label} [{svc_class}] (Page {page_num + 1}/{max_pages}) — Query {query_index}/{total_planned_queries}...",
                     )
 
-                all_raw_options[r_str] = opts
-                summaries.append(analyze_single_route(orig, dest, opts))
+                    try:
+                        payload = fetch_trips_page(
+                            origin_id=orig_id,
+                            destination_id=dest_id,
+                            service_class=svc_class,
+                            max_stops=int(max_stops),
+                            use_ground_network=use_ground_network,
+                            match_inbound_carrier=match_inbound_carrier,
+                            capacity=int(min_capacity),
+                            page=page_num,
+                            page_size=int(page_size),
+                            api_key=api_key,
+                            status_placeholder=status_box,
+                        )
+                    except requests.Timeout:
+                        st.error(f"Request timed out (>15s) for {sector_label} [{svc_class}]. AirlineSim server may be busy.")
+                        break
+                    except requests.HTTPError as http_err:
+                        status_code = http_err.response.status_code if http_err.response is not None else "Unknown"
+                        st.error(f"HTTP {status_code} on {sector_label} [{svc_class}]: {http_err}")
+                        break
+                    except Exception as exc:
+                        st.error(f"Request failed on {sector_label} [{svc_class}]: {exc}")
+                        break
 
-        if summaries:
-            # --- CROSS-ROUTE EXECUTIVE COMPARISON MATRIX ---
-            st.subheader("2. Cross-Route Competitive Executive Summary")
-            st.caption(
-                "Side-by-side comparison of price/time deltas against top competitors and imminent (0–24h) seat pressure."
-            )
+                    pag = payload.get("pagination", {})
+                    if page_num == 0:
+                        pagination_meta.append(
+                            {
+                                "Sector": sector_label,
+                                "Class": svc_class,
+                                "Returned": len(payload.get("data", [])),
+                                "Total Available": pag.get("count", 0),
+                                "Total Pages": pag.get("pages", 1),
+                            }
+                        )
 
-            overview_rows = []
-            for s in summaries:
-                overview_rows.append(
-                    {
-                        "Route": s.route_str,
-                        "Our Min Fare": f"{s.own_min_price:,.0f} AS$" if s.own_min_price is not None else "—",
-                        "Rival Min Fare": f"{s.comp_min_price:,.0f} AS$" if s.comp_min_price is not None else "—",
-                        "Δ Price vs Rival": fmt_delta_price(s.price_diff_as, s.price_diff_pct),
-                        "Our Fastest Time": fmt_duration(s.own_min_time_min),
-                        "Rival Fastest Time": fmt_duration(s.comp_min_time_min),
-                        "Δ Time vs Rival": fmt_delta_duration(s.time_diff_min),
-                        "Best ORS (Us / Rival)": f"{s.own_best_ors or '—'} / {s.comp_best_ors or '—'}",
-                        "0–24h Min Avail": f"{s.avail_0_24h_min:.1f}%" if s.avail_0_24h_min is not None else "—",
-                        "0–24h Avg Avail": f"{s.avail_0_24h_avg:.1f}%" if s.avail_0_24h_avg is not None else "—",
-                        "Time-Weighted Avail": f"{s.weighted_avail_pct:.1f}%" if s.weighted_avail_pct is not None else "—",
-                        "Fill Velocity (72h→24h)": (
-                            f"+{s.fill_velocity_pct:.1f} pts"
-                            if (s.fill_velocity_pct is not None and s.fill_velocity_pct >= 0)
-                            else (f"{s.fill_velocity_pct:.1f} pts" if s.fill_velocity_pct is not None else "—")
-                        ),
-                        "Decision Signal": s.action_signal,
-                    }
+                    parsed_rows = parse_trips_response(
+                        raw_json=payload,
+                        sector_label=sector_label,
+                        service_class=svc_class,
+                        id_to_iata=id_to_iata,
+                        my_carrier_id=int(my_carrier_id),
+                    )
+                    all_rows.extend(parsed_rows)
+
+                    if page_num + 1 >= pag.get("pages", 1):
+                        break
+
+        overall_progress.empty()
+        status_box.empty()
+
+        st.session_state["results_df"] = pd.DataFrame(all_rows)
+        st.session_state["pagination_df"] = pd.DataFrame(pagination_meta)
+
+    # -------------------------------------------------------------------------
+    # Analytics & Comparative Views
+    # -------------------------------------------------------------------------
+    if "results_df" in st.session_state and not st.session_state["results_df"].empty:
+        df: pd.DataFrame = st.session_state["results_df"].copy()
+        pag_df: pd.DataFrame = st.session_state.get("pagination_df", pd.DataFrame())
+
+        st.divider()
+
+        f1, f2, f3, f4 = st.columns(4)
+        sector_filter = f1.multiselect(
+            "Filter Sector",
+            options=sorted(df["Sector"].unique()),
+            default=sorted(df["Sector"].unique()),
+        )
+        class_filter = f2.multiselect(
+            "Filter Class",
+            options=sorted(df["Class"].unique()),
+            default=sorted(df["Class"].unique()),
+        )
+        group_filter = f3.multiselect(
+            "Filter Operator Group",
+            options=sorted(df["Group"].unique()),
+            default=sorted(df["Group"].unique()),
+        )
+        only_available = f4.checkbox("Only Seats Avail > 0", value=False)
+
+        filtered = df[
+            df["Sector"].isin(sector_filter)
+            & df["Class"].isin(class_filter)
+            & df["Group"].isin(group_filter)
+        ]
+        if only_available:
+            filtered = filtered[filtered["Seats Avail"] > 0]
+
+        my_df = filtered[filtered["Group"].str.startswith("My Airline")]
+        comp_df = filtered[~filtered["Group"].str.startswith("My Airline")]
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Total Itineraries", len(filtered))
+        k2.metric(
+            "My Airline Options",
+            len(my_df),
+            delta=f"{(len(my_df)/len(filtered)*100):.1f}% share" if len(filtered) else "0%",
+        )
+        k3.metric(
+            "My Transfer Connections",
+            int((my_df["Stops"] > 0).sum()),
+        )
+        k4.metric(
+            "My Avg Fare vs Market",
+            f"AS$ {my_df['Price (AS$)'].mean():,.0f}" if not my_df.empty else "N/A",
+            delta=(
+                f"{my_df['Price (AS$)'].mean() - comp_df['Price (AS$)'].mean():+,.0f} vs comp"
+                if (not my_df.empty and not comp_df.empty)
+                else None
+            ),
+            delta_color="inverse",
+        )
+        k5.metric(
+            "My Avg Transfer Wait",
+            format_minutes(my_df[my_df["Stops"] > 0]["Transfer (min)"].mean())
+            if not my_df[my_df["Stops"] > 0].empty
+            else "N/A",
+        )
+
+        tab_bench, tab_hubs, tab_all, tab_meta = st.tabs(
+            [
+                "📊 Sector & Carrier Benchmark",
+                "🔄 Transfer Hub & Layover Analysis",
+                "📋 All Itineraries Explorer",
+                "📑 API Pagination Coverage",
+            ]
+        )
+
+        with tab_bench:
+            st.subheader("My Airline vs. Competitors by Sector & Class")
+            if filtered.empty:
+                st.info("No itineraries match the current filters.")
+            else:
+                summary = (
+                    filtered.groupby(["Sector", "Class", "Group", "Carrier"], as_index=False)
+                    .agg(
+                        Itineraries=("Flights", "count"),
+                        Direct=("Stops", lambda s: int((s == 0).sum())),
+                        Connecting=("Stops", lambda s: int((s > 0).sum())),
+                        Min_Fare=("Price (AS$)", "min"),
+                        Avg_Fare=("Price (AS$)", "mean"),
+                        Avg_Duration_Min=("Duration (min)", "mean"),
+                        Avg_Transfer_Min=("Transfer (min)", lambda s: s[s > 0].mean() if (s > 0).any() else 0.0),
+                        Open_Seats_Sum=("Seats Avail", "sum"),
+                    )
+                    .sort_values(["Sector", "Class", "Group", "Avg_Fare"])
+                )
+                summary["Avg Duration"] = summary["Avg_Duration_Min"].apply(format_minutes)
+                summary["Avg Layover"] = summary["Avg_Transfer_Min"].apply(
+                    lambda m: format_minutes(m) if m > 0 else "—"
+                )
+                summary["Min Fare"] = summary["Min_Fare"].map(lambda x: f"AS$ {x:,.0f}")
+                summary["Avg Fare"] = summary["Avg_Fare"].map(lambda x: f"AS$ {x:,.0f}")
+
+                display_cols = [
+                    "Sector",
+                    "Class",
+                    "Group",
+                    "Carrier",
+                    "Itineraries",
+                    "Direct",
+                    "Connecting",
+                    "Min Fare",
+                    "Avg Fare",
+                    "Avg Duration",
+                    "Avg Layover",
+                    "Open_Seats_Sum",
+                ]
+                st.dataframe(summary[display_cols], use_container_width=True, hide_index=True)
+
+        with tab_hubs:
+            st.subheader("Connecting Itinerary & Hub Efficiency Breakdown")
+            conn_df = filtered[filtered["Stops"] > 0].copy()
+            if conn_df.empty:
+                st.info("No multi-segment connecting itineraries found in the current selection (try `maxStops >= 1`).")
+            else:
+                hub_summary = (
+                    conn_df.groupby(["Sector", "Class", "Group", "Carrier", "Via"], as_index=False)
+                    .agg(
+                        Connections=("Flights", "count"),
+                        Min_Layover_Min=("Transfer (min)", "min"),
+                        Avg_Layover_Min=("Transfer (min)", "mean"),
+                        Max_Layover_Min=("Transfer (min)", "max"),
+                        Avg_Total_Dur=("Duration (min)", "mean"),
+                        Avg_Fare=("Price (AS$)", "mean"),
+                        Avail_Options=("Seats Avail", lambda s: int((s > 0).sum())),
+                    )
+                    .sort_values(["Sector", "Class", "Avg_Total_Dur"])
+                )
+                hub_summary["Min Layover"] = hub_summary["Min_Layover_Min"].apply(format_minutes)
+                hub_summary["Avg Layover"] = hub_summary["Avg_Layover_Min"].apply(format_minutes)
+                hub_summary["Max Layover"] = hub_summary["Max_Layover_Min"].apply(format_minutes)
+                hub_summary["Avg Total Time"] = hub_summary["Avg_Total_Dur"].apply(format_minutes)
+                hub_summary["Avg Fare"] = hub_summary["Avg_Fare"].map(lambda x: f"AS$ {x:,.0f}")
+
+                st.dataframe(
+                    hub_summary[
+                        [
+                            "Sector",
+                            "Class",
+                            "Group",
+                            "Carrier",
+                            "Via",
+                            "Connections",
+                            "Avail_Options",
+                            "Min Layover",
+                            "Avg Layover",
+                            "Max Layover",
+                            "Avg Total Time",
+                            "Avg Fare",
+                        ]
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
                 )
 
-            st.dataframe(pd.DataFrame(overview_rows), use_container_width=True, hide_index=True)
-
-            # Combined Markdown export
-            combined_md = "\n\n---\n\n".join(s.markdown_report for s in summaries)
-            st.download_button(
-                "📥 Download All Route Markdown Reports (.md)",
-                combined_md,
-                "route_competitor_reports.md",
-                "text/markdown",
+        with tab_all:
+            st.subheader("Detailed Itinerary Comparison Table")
+            sort_by = st.selectbox(
+                "Sort itineraries by",
+                options=["Duration (min)", "Price (AS$)", "Transfer (min)", "Departure (UTC)", "Seats Avail"],
+                index=0,
+            )
+            sorted_df = filtered.sort_values(
+                by=["Sector", "Class", sort_by],
+                ascending=[True, True, sort_by != "Seats Avail"],
             )
 
-            st.markdown("---")
+            table_cols = [
+                "Sector",
+                "Class",
+                "Group",
+                "Carrier",
+                "Routing",
+                "Stops",
+                "Flights",
+                "Aircraft",
+                "Departure (UTC)",
+                "Arrival (UTC)",
+                "Total Duration",
+                "Transfer Time",
+                "Price (AS$)",
+                "Seats Avail",
+            ]
+            st.dataframe(sorted_df[table_cols], use_container_width=True, hide_index=True)
 
-            # --- PER-ROUTE SUMMARY CARDS & BOOKING CURVE CHARTS ---
-            st.subheader("3. Per-Route Key Metrics & Detailed Markdown Reports")
+            csv_data = sorted_df[table_cols].to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "⬇️ Download Filtered Results (CSV)",
+                data=csv_data,
+                file_name="airlinesim_transfer_analysis.csv",
+                mime="text/csv",
+            )
 
-            for s in summaries:
-                with st.container(border=True):
-                    top_l, top_r = st.columns([3, 2])
-                    with top_l:
-                        st.markdown(f"### 🛫 {s.route_str}")
-                        st.markdown(f"**Signal:** {s.action_signal}")
-                    with top_r:
-                        st.markdown(
-                            f"**72h Itineraries:** `{s.own_options_count}` Own (`{s.own_flight_share_pct:.1f}%` share) vs. `{s.comp_options_count}` Competitor"
-                        )
+        with tab_meta:
+            st.subheader("API Pagination & Coverage Check")
+            if not pag_df.empty:
+                st.dataframe(pag_df, use_container_width=True, hide_index=True)
 
-                    # 5-column KPI strip per route
-                    c1, c2, c3, c4, c5 = st.columns(5)
-                    c1.metric(
-                        "Lowest Fare (Us)",
-                        f"{s.own_min_price:,.0f} AS$" if s.own_min_price is not None else "—",
-                        delta=fmt_delta_price(s.price_diff_as, s.price_diff_pct),
-                        delta_color="inverse",  # Negative price diff (cheaper) highlights green
-                    )
-                    c2.metric(
-                        "Fastest Time (Us)",
-                        fmt_duration(s.own_min_time_min),
-                        delta=fmt_delta_duration(s.time_diff_min),
-                        delta_color="inverse",  # Negative time diff (faster) highlights green
-                    )
-                    c3.metric(
-                        "Best ORS Rating",
-                        f"{s.own_best_ors}" if s.own_best_ors is not None else "—",
-                        delta=(
-                            f"{s.own_best_ors - s.comp_best_ors:+d} vs Rival"
-                            if (s.own_best_ors is not None and s.comp_best_ors is not None)
-                            else None
-                        ),
-                    )
-                    c4.metric(
-                        "0–24h Imminent Avail",
-                        f"{s.avail_0_24h_avg:.1f}%" if s.avail_0_24h_avg is not None else "—",
-                        delta=(
-                            f"Tightest: {s.avail_0_24h_min:.1f}%"
-                            if s.avail_0_24h_min is not None
-                            else None
-                        ),
-                        delta_color="off",
-                    )
-                    c5.metric(
-                        "Time-Weighted Avail",
-                        f"{s.weighted_avail_pct:.1f}%" if s.weighted_avail_pct is not None else "—",
-                        delta=(
-                            f"Fill Velocity: {s.fill_velocity_pct:+.1f} pts"
-                            if s.fill_velocity_pct is not None
-                            else None
-                        ),
-                        delta_color="off",
-                    )
+    elif "results_df" in st.session_state:
+        st.warning("The API returned 0 itineraries for the requested sectors and parameters.")
 
-                    # Booking Curve Chart (0-24h vs 24-48h vs 48-72h)
-                    bucket_chart_rows = []
-                    for label, val in [
-                        ("0–24h (Imminent)", s.avail_0_24h_avg),
-                        ("24–48h (Mid-Window)", s.avail_24_48h_avg),
-                        ("48–72h (Outer Window)", s.avail_48_72h_avg),
-                    ]:
-                        if val is not None:
-                            bucket_chart_rows.append(
-                                {"Horizon": label, "Avg Seat Availability (%)": val}
-                            )
 
-                    if bucket_chart_rows:
-                        fig_curve = px.bar(
-                            pd.DataFrame(bucket_chart_rows),
-                            x="Horizon",
-                            y="Avg Seat Availability (%)",
-                            text="Avg Seat Availability (%)",
-                            color="Horizon",
-                            color_discrete_sequence=["#ff6b6b", "#ffd166", "#87d3e8"],
-                            title=f"{s.route_str} — Booking Window Availability Curve (0–72h)",
-                        )
-                        fig_curve.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
-                        fig_curve.update_layout(
-                            height=240,
-                            showlegend=False,
-                            yaxis_range=[0, 110],
-                            margin=dict(l=10, r=10, t=35, b=10),
-                        )
-                        st.plotly_chart(fig_curve, use_container_width=True)
-
-                    with st.expander(f"📄 View Full Markdown Report for {s.route_str}"):
-                        st.markdown(s.markdown_report)
-                        st.download_button(
-                            f"📥 Download {s.route_str}.md",
-                            s.markdown_report,
-                            f"{s.route_str}_report.md",
-                            "text/markdown",
-                            key=f"dl_md_{s.route_str}",
-                        )
+if __name__ == "__main__":
+    main()
