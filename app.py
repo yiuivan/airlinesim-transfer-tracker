@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -61,10 +60,7 @@ def get_api_key() -> str:
 
 
 def enforce_rate_limit(status_placeholder) -> None:
-    """
-    Enforce a strict sliding-window rate limit of 5 requests per 60 seconds.
-    Stores timestamps in st.session_state so limits persist across reruns.
-    """
+    """Enforce a strict sliding-window rate limit of 5 requests per 60 seconds."""
     if "api_call_timestamps" not in st.session_state:
         st.session_state["api_call_timestamps"] = []
 
@@ -80,7 +76,7 @@ def enforce_rate_limit(status_placeholder) -> None:
 
         if wait_seconds > 0:
             progress_bar = status_placeholder.progress(
-                0.0, text=f"⏳ Rate limit reached (5/min). Waiting {wait_seconds:.1f}s..."
+                0.0, text=f"Rate limit reached (5/min). Waiting {wait_seconds:.1f}s..."
             )
             start_wait = time.time()
             while True:
@@ -91,7 +87,7 @@ def enforce_rate_limit(status_placeholder) -> None:
                 pct = min(1.0, elapsed / wait_seconds)
                 progress_bar.progress(
                     pct,
-                    text=f"⏳ Rate limit protection: waiting {remaining:.1f}s before next API call...",
+                    text=f"Rate limit protection: waiting {remaining:.1f}s before next API call...",
                 )
                 time.sleep(min(0.25, remaining))
             progress_bar.empty()
@@ -107,17 +103,12 @@ def enforce_rate_limit(status_placeholder) -> None:
 
 @st.cache_data(ttl=600, show_spinner=False)
 def _cached_http_get(url: str, params_tuple: Tuple[Tuple[str, Any], ...], _api_key: str) -> Dict[str, Any]:
-    """
-    Cached HTTP GET call. Leading underscore on `_api_key` tells Streamlit
-    not to hash the secret string while keeping it out of logs.
-    """
     headers = {
         "X-Api-Key": _api_key,
         "Accept": "application/json",
         "User-Agent": "AuroraAirHK-TransferAnalyzer/1.0",
     }
     params = dict(params_tuple)
-    # (5s connect timeout, 15s read timeout) prevents infinite hangs
     resp = requests.get(url, headers=headers, params=params, timeout=(5, 15))
     resp.raise_for_status()
     return resp.json()
@@ -353,37 +344,65 @@ def parse_trips_response(
     return rows
 
 
-def parse_sector_inputs(raw_text: str, iata_map: Dict[str, Any]) -> Tuple[List[Tuple[str, str, int, int]], List[str]]:
-    tokens = [t.strip().upper() for t in re.split(r"[\s,;]+", raw_text) if t.strip()]
-    valid_sectors: List[Tuple[str, str, int, int]] = []
+def validate_route_table(
+    edited_df: pd.DataFrame, iata_map: Dict[str, Any]
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Validate each row in the route editor table and return structured tasks
+    with per-route class selections.
+    """
+    valid_tasks: List[Dict[str, Any]] = []
     errors: List[str] = []
     seen = set()
 
-    for token in tokens:
-        if "-" not in token:
-            errors.append(f"Invalid format `{token}` (expected `ORG-DST`, e.g., `HKG-TPE`).")
-            continue
-        parts = token.split("-")
-        if len(parts) != 2 or not parts[0] or not parts[1]:
-            errors.append(f"Invalid format `{token}`.")
+    for idx, row in edited_df.iterrows():
+        row_num = int(idx) + 1
+        orig = str(row.get("Origin") or "").strip().upper()
+        dest = str(row.get("Destination") or "").strip().upper()
+
+        # Skip completely blank trailing rows added by user
+        if not orig and not dest:
             continue
 
-        orig, dest = parts[0], parts[1]
         if orig not in iata_map:
-            errors.append(f"Unknown origin IATA code `{orig}` in `{token}`.")
+            errors.append(f"Row {row_num}: Unknown Origin IATA code `{orig}`.")
             continue
         if dest not in iata_map:
-            errors.append(f"Unknown destination IATA code `{dest}` in `{token}`.")
+            errors.append(f"Row {row_num}: Unknown Destination IATA code `{dest}`.")
             continue
         if orig == dest:
-            errors.append(f"Origin and destination cannot be identical (`{token}`).")
+            errors.append(f"Row {row_num}: Origin and Destination cannot both be `{orig}`.")
             continue
 
-        if (orig, dest) not in seen:
-            seen.add((orig, dest))
-            valid_sectors.append((orig, dest, int(iata_map[orig]["id"]), int(iata_map[dest]["id"])))
+        classes: List[str] = []
+        if bool(row.get("Y")):
+            classes.append("Y")
+        if bool(row.get("C")):
+            classes.append("C")
+        if bool(row.get("F")):
+            classes.append("F")
 
-    return valid_sectors, errors
+        if not classes:
+            errors.append(f"Row {row_num} ({orig}-{dest}): Select at least one cabin class (Y, C, or F).")
+            continue
+
+        if (orig, dest) in seen:
+            errors.append(f"Row {row_num}: Duplicate route `{orig}-{dest}` ignored.")
+            continue
+
+        seen.add((orig, dest))
+        valid_tasks.append(
+            {
+                "orig": orig,
+                "dest": dest,
+                "sector": f"{orig}-{dest}",
+                "orig_id": int(iata_map[orig]["id"]),
+                "dest_id": int(iata_map[dest]["id"]),
+                "classes": classes,
+            }
+        )
+
+    return valid_tasks, errors
 
 
 # -----------------------------------------------------------------------------
@@ -391,7 +410,7 @@ def parse_sector_inputs(raw_text: str, iata_map: Dict[str, Any]) -> Tuple[List[T
 # -----------------------------------------------------------------------------
 def main():
     st.title("✈️ AirlineSim Transfer & Connection Analyzer")
-    st.caption("Paine Server • Batch O&D Transfer Benchmarking with 5-Query/Min Rate Protection")
+    st.caption("Paine Server • Per-Route Class Selection & Transfer Benchmarking (5-Query/Min Rate Protection)")
 
     iata_map, id_to_iata = load_airports("airports.json")
     if not iata_map:
@@ -466,49 +485,74 @@ def main():
             st.caption(f"Oldest call expires in **{reset_in:.1f}s**")
 
     # -------------------------------------------------------------------------
-    # Main Input Panel: Multi-Sector Input & Service Class Checkboxes
+    # Main Input Panel: One Line per Route with Individual Class Toggles
     # -------------------------------------------------------------------------
-    col_input, col_classes = st.columns([2.2, 1.3])
+    st.subheader("Routes & Cabin Classes")
+    st.caption("Add or delete rows below (`+` at the bottom of the table adds a route; select a row's left checkbox and press `Delete` to remove it).")
 
-    with col_input:
-        sector_text = st.text_area(
-            "Enter O&D Sectors (comma, space, or newline separated)",
-            value="HKG-TPE",
-            height=90,
-            placeholder="e.g. SYD-LHR, HKG-TPE, NRT-CDG",
+    if "route_rows" not in st.session_state:
+        st.session_state["route_rows"] = pd.DataFrame(
+            [
+                {"Origin": "HKG", "Destination": "TPE", "Y": True, "C": True, "F": True},
+                {"Origin": "SYD", "Destination": "LHR", "Y": True, "C": True, "F": False},
+            ]
         )
 
-    with col_classes:
-        st.markdown("**Service Classes (1 query per class/sector)**")
-        c1, c2, c3 = st.columns(3)
-        chk_y = c1.checkbox("Economy (Y)", value=True)
-        chk_c = c2.checkbox("Business (C)", value=True)
-        chk_f = c3.checkbox("First (F)", value=True)
+    edited_routes = st.data_editor(
+        st.session_state["route_rows"],
+        num_rows="dynamic",
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Origin": st.column_config.TextColumn(
+                "Origin (IATA)",
+                help="3-letter IATA airport code (e.g. HKG, SYD)",
+                max_chars=3,
+                required=True,
+                default="",
+            ),
+            "Destination": st.column_config.TextColumn(
+                "Destination (IATA)",
+                help="3-letter IATA airport code (e.g. TPE, LHR)",
+                max_chars=3,
+                required=True,
+                default="",
+            ),
+            "Y": st.column_config.CheckboxColumn(
+                "Economy (Y)",
+                default=True,
+            ),
+            "C": st.column_config.CheckboxColumn(
+                "Business (C)",
+                default=True,
+            ),
+            "F": st.column_config.CheckboxColumn(
+                "First (F)",
+                default=True,
+            ),
+        },
+        key="route_editor",
+    )
 
-        selected_classes: List[str] = []
-        if chk_y:
-            selected_classes.append("Y")
-        if chk_c:
-            selected_classes.append("C")
-        if chk_f:
-            selected_classes.append("F")
-
-    valid_sectors, parse_errors = parse_sector_inputs(sector_text, iata_map)
+    valid_tasks, parse_errors = validate_route_table(edited_routes, iata_map)
     for err in parse_errors:
         st.warning(err)
 
-    total_planned_queries = len(valid_sectors) * len(selected_classes) * int(max_pages)
+    total_class_pairs = sum(len(t["classes"]) for t in valid_tasks)
+    total_planned_queries = total_class_pairs * int(max_pages)
     est_batches = (total_planned_queries - 1) // RATE_LIMIT_MAX_CALLS if total_planned_queries > 0 else 0
     est_wait_sec = est_batches * 60
 
     if total_planned_queries > 0:
+        route_breakdown = ", ".join(f"{t['sector']} ({'/'.join(t['classes'])})" for t in valid_tasks)
         eta_note = f" (~{est_wait_sec}s cooldown if uncached)" if est_wait_sec > 0 else " (fits in 1 burst)"
         st.info(
-            f"**Planned Workload:** {len(valid_sectors)} sector(s) × {len(selected_classes)} class(es) "
-            f"× {max_pages} page(s) = **{total_planned_queries} API query(ies)**{eta_note}."
+            f"**Planned Workload:** {len(valid_tasks)} route(s) · {total_class_pairs} class query(ies) "
+            f"× {max_pages} page(s) = **{total_planned_queries} API call(s)**{eta_note}\n\n"
+            f"**Queue:** {route_breakdown}"
         )
     else:
-        st.warning("Enter at least one valid sector and select at least one service class.")
+        st.warning("Add at least one valid route with one or more selected classes (Y, C, F).")
 
     run_clicked = st.button(
         "🚀 Run Transfer Analysis",
@@ -527,9 +571,12 @@ def main():
         overall_progress = st.progress(0.0, text="Initializing API requests...")
 
         query_index = 0
-        for orig, dest, orig_id, dest_id in valid_sectors:
-            sector_label = f"{orig}-{dest}"
-            for svc_class in selected_classes:
+        for task in valid_tasks:
+            sector_label = task["sector"]
+            orig_id = task["orig_id"]
+            dest_id = task["dest_id"]
+
+            for svc_class in task["classes"]:
                 for page_num in range(int(max_pages)):
                     query_index += 1
                     overall_progress.progress(
@@ -552,7 +599,7 @@ def main():
                             status_placeholder=status_box,
                         )
                     except requests.Timeout:
-                        st.error(f"Request timed out (>15s) for {sector_label} [{svc_class}]. AirlineSim server may be busy.")
+                        st.error(f"Request timed out (>15s) for {sector_label} [{svc_class}].")
                         break
                     except requests.HTTPError as http_err:
                         status_code = http_err.response.status_code if http_err.response is not None else "Unknown"
