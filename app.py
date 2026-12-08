@@ -18,13 +18,12 @@ st.set_page_config(
 )
 
 API_BASE_URL = "https://paine.airlinesim.aero/api/v2/distribution-system/trips"
-RATE_LIMIT_MAX_CALLS = 2
-RATE_LIMIT_WINDOW_SEC = 10.0
+MAX_RATE_LIMIT_RETRIES = 5
 DEFAULT_MY_CARRIER_ID = 3313  # Aurora Air HK (FA)
 
 
 # -----------------------------------------------------------------------------
-# Data Loading & Rate-Limited API Client
+# Data Loading & Dynamic Rate-Limited API Client
 # -----------------------------------------------------------------------------
 @st.cache_resource
 def load_airports(filepath: str = "airports.json") -> Tuple[Dict[str, Any], Dict[int, str]]:
@@ -59,59 +58,77 @@ def get_api_key() -> str:
         st.stop()
 
 
-def enforce_rate_limit(status_placeholder) -> None:
-    """Enforce a strict sliding-window rate limit of 5 requests per 60 seconds."""
-    if "api_call_timestamps" not in st.session_state:
-        st.session_state["api_call_timestamps"] = []
-
-    now = time.time()
-    st.session_state["api_call_timestamps"] = [
-        ts for ts in st.session_state["api_call_timestamps"]
-        if now - ts < RATE_LIMIT_WINDOW_SEC
-    ]
-
-    if len(st.session_state["api_call_timestamps"]) >= RATE_LIMIT_MAX_CALLS:
-        oldest_ts = min(st.session_state["api_call_timestamps"])
-        wait_seconds = (oldest_ts + RATE_LIMIT_WINDOW_SEC) - now + 0.3
-
-        if wait_seconds > 0:
-            progress_bar = status_placeholder.progress(
-                0.0, text=f"Rate limit reached (5/min). Waiting {wait_seconds:.1f}s..."
-            )
-            start_wait = time.time()
-            while True:
-                elapsed = time.time() - start_wait
-                remaining = max(0.0, wait_seconds - elapsed)
-                if remaining <= 0:
-                    break
-                pct = min(1.0, elapsed / wait_seconds)
-                progress_bar.progress(
-                    pct,
-                    text=f"Rate limit protection: waiting {remaining:.1f}s before next API call...",
-                )
-                time.sleep(min(0.25, remaining))
-            progress_bar.empty()
-
-        now = time.time()
-        st.session_state["api_call_timestamps"] = [
-            ts for ts in st.session_state["api_call_timestamps"]
-            if now - ts < RATE_LIMIT_WINDOW_SEC
-        ]
-
-    st.session_state["api_call_timestamps"].append(time.time())
+def wait_with_progress(wait_seconds: float, status_placeholder, attempt: int) -> None:
+    """Display a live countdown progress bar for the exact server-requested retryAfter duration."""
+    total_wait = max(0.5, float(wait_seconds) + 0.25)  # +250ms buffer so the window cleanly clears
+    progress_bar = status_placeholder.progress(
+        0.0,
+        text=f"⏳ Rate limit exceeded (attempt {attempt}/{MAX_RATE_LIMIT_RETRIES}). Retrying in {total_wait:.1f}s...",
+    )
+    start_time = time.time()
+    while True:
+        elapsed = time.time() - start_time
+        remaining = max(0.0, total_wait - elapsed)
+        if remaining <= 0:
+            break
+        progress_bar.progress(
+            min(1.0, elapsed / total_wait),
+            text=f"⏳ Rate limit exceeded (attempt {attempt}/{MAX_RATE_LIMIT_RETRIES}). Auto-retrying in {remaining:.1f}s...",
+        )
+        time.sleep(min(0.2, remaining))
+    progress_bar.empty()
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _cached_http_get(url: str, params_tuple: Tuple[Tuple[str, Any], ...], _api_key: str) -> Dict[str, Any]:
+def _cached_http_get(
+    url: str,
+    params_tuple: Tuple[Tuple[str, Any], ...],
+    _api_key: str,
+    _status_placeholder: Any,
+) -> Dict[str, Any]:
+    """
+    Execute cached HTTP GET with automatic retry on `rate_limit_exceeded`
+    using the dynamic `retryAfter` seconds returned by the API.
+    """
     headers = {
         "X-Api-Key": _api_key,
         "Accept": "application/json",
         "User-Agent": "AuroraAirHK-TransferAnalyzer/1.0",
     }
     params = dict(params_tuple)
-    resp = requests.get(url, headers=headers, params=params, timeout=(5, 15))
-    resp.raise_for_status()
-    return resp.json()
+
+    for attempt in range(1, MAX_RATE_LIMIT_RETRIES + 1):
+        resp = requests.get(url, headers=headers, params=params, timeout=(5, 15))
+
+        # Check for HTTP 429 or JSON rate_limit_exceeded payload
+        is_rate_limited = resp.status_code == 429
+        retry_after: Optional[float] = None
+
+        try:
+            body = resp.json()
+            if isinstance(body, dict) and body.get("code") == "rate_limit_exceeded":
+                is_rate_limited = True
+                if body.get("retryAfter") is not None:
+                    retry_after = float(body["retryAfter"])
+        except ValueError:
+            body = None
+
+        if is_rate_limited:
+            if retry_after is None:
+                header_retry = resp.headers.get("Retry-After")
+                retry_after = float(header_retry) if header_retry and header_retry.isdigit() else 5.0
+
+            if attempt >= MAX_RATE_LIMIT_RETRIES:
+                resp.raise_for_status()
+                raise RuntimeError(f"Rate limit exceeded after {MAX_RATE_LIMIT_RETRIES} retries.")
+
+            wait_with_progress(retry_after, _status_placeholder, attempt)
+            continue
+
+        resp.raise_for_status()
+        return body if isinstance(body, dict) else resp.json()
+
+    raise RuntimeError("Unexpected exit from HTTP retry loop.")
 
 
 def fetch_trips_page(
@@ -127,7 +144,7 @@ def fetch_trips_page(
     api_key: str,
     status_placeholder,
 ) -> Dict[str, Any]:
-    """Checks local session cache first; on cache miss, enforces 5/min limit before GET."""
+    """Fetch a single trips page using Streamlit cache and dynamic rate-limit retry."""
     params = {
         "originId": origin_id,
         "destinationId": destination_id,
@@ -144,12 +161,9 @@ def fetch_trips_page(
 
     if "fetched_cache_keys" not in st.session_state:
         st.session_state["fetched_cache_keys"] = set()
+    st.session_state["fetched_cache_keys"].add(params_tuple)
 
-    if params_tuple not in st.session_state["fetched_cache_keys"]:
-        enforce_rate_limit(status_placeholder)
-        st.session_state["fetched_cache_keys"].add(params_tuple)
-
-    return _cached_http_get(API_BASE_URL, params_tuple, api_key)
+    return _cached_http_get(API_BASE_URL, params_tuple, api_key, status_placeholder)
 
 
 # -----------------------------------------------------------------------------
@@ -623,7 +637,7 @@ def render_route_dashboard(route_df: pd.DataFrame, route_pag_df: pd.DataFrame, s
 # -----------------------------------------------------------------------------
 def main():
     st.title("✈️ AirlineSim Transfer & Connection Analyzer")
-    st.caption("Paine Server • Bidirectional O&D Transfer Benchmarking (5-Query/Min Rate Protection)")
+    st.caption("Paine Server • Bidirectional O&D Transfer Benchmarking (Dynamic Auto-Retry on Rate Limit)")
 
     iata_map, id_to_iata = load_airports("airports.json")
     if not iata_map:
@@ -678,24 +692,17 @@ def main():
             min_value=1,
             max_value=5,
             value=1,
-            help="Each extra page counts as an additional API request toward the 5/min limit.",
+            help="Each extra page counts as an additional API request.",
         )
 
         st.divider()
-        st.subheader("🛡️ Rate-Limit Monitor")
-        now = time.time()
-        recent_calls = [
-            ts for ts in st.session_state.get("api_call_timestamps", [])
-            if now - ts < RATE_LIMIT_WINDOW_SEC
-        ]
-        remaining_quota = max(0, RATE_LIMIT_MAX_CALLS - len(recent_calls))
-        st.metric(
-            label="Available Burst Quota (60s window)",
-            value=f"{remaining_quota} / {RATE_LIMIT_MAX_CALLS} calls",
+        st.subheader("🛡️ Rate-Limit Handling")
+        cached_count = len(st.session_state.get("fetched_cache_keys", set()))
+        st.metric(label="Cached Queries (10m TTL)", value=f"{cached_count} query(ies)")
+        st.caption(
+            "Fires immediately with no artificial cooldown; if `rate_limit_exceeded` occurs, "
+            "automatically pauses for the exact `retryAfter` seconds and retries."
         )
-        if recent_calls:
-            reset_in = max(0.0, (min(recent_calls) + RATE_LIMIT_WINDOW_SEC) - now)
-            st.caption(f"Oldest call expires in **{reset_in:.1f}s**")
 
     # -------------------------------------------------------------------------
     # Main Input Panel: One Line per Route Pair -> Two One-Way Queries
@@ -755,15 +762,12 @@ def main():
 
     total_class_pairs = sum(len(t["classes"]) for t in valid_tasks)
     total_planned_queries = total_class_pairs * int(max_pages)
-    est_batches = (total_planned_queries - 1) // RATE_LIMIT_MAX_CALLS if total_planned_queries > 0 else 0
-    est_wait_sec = est_batches * 60
 
     if total_planned_queries > 0:
         route_breakdown = ", ".join(f"{t['sector']} ({'/'.join(t['classes'])})" for t in valid_tasks)
-        eta_note = f" (~{est_wait_sec}s cooldown if uncached)" if est_wait_sec > 0 else " (fits in 1 burst)"
         st.info(
             f"**Planned Workload:** {len(valid_tasks)} directional route(s) · {total_class_pairs} class query(ies) "
-            f"× {max_pages} page(s) = **{total_planned_queries} API call(s)**{eta_note}\n\n"
+            f"× {max_pages} page(s) = **{total_planned_queries} API call(s)** (auto-retries using server `retryAfter` if rate-limited)\n\n"
             f"**Queue:** {route_breakdown}"
         )
     else:
@@ -777,7 +781,7 @@ def main():
     )
 
     # -------------------------------------------------------------------------
-    # Execution Loop with Live Progress & Timeout Protection
+    # Execution Loop with Dynamic Rate-Limit Auto-Retry
     # -------------------------------------------------------------------------
     if run_clicked and total_planned_queries > 0:
         all_rows: List[Dict[str, Any]] = []
