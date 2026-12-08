@@ -19,12 +19,13 @@ st.set_page_config(
 
 API_BASE_URL = "https://paine.airlinesim.aero/api/v2/distribution-system/trips"
 MAX_RATE_LIMIT_RETRIES = 10
-MIN_SECONDS_BETWEEN_CALLS = 6.2
+MIN_SECONDS_BETWEEN_CALLS = 12.2  # Keeps burst rate strictly <= 5 calls / 60s
+CACHE_TTL_SECONDS = 600
 DEFAULT_MY_CARRIER_ID = 3313  # Aurora Air HK (FA)
 
 
 # -----------------------------------------------------------------------------
-# Data Loading & Dynamic Rate-Limited API Client
+# Data Loading & Pure Cached HTTP Client
 # -----------------------------------------------------------------------------
 @st.cache_resource
 def load_airports(filepath: str = "airports.json") -> Tuple[Dict[str, Any], Dict[int, str]]:
@@ -59,13 +60,10 @@ def get_api_key() -> str:
         st.stop()
 
 
-def wait_with_progress(wait_seconds: float, status_placeholder, attempt: int) -> None:
-    """Display a live countdown progress bar for the exact server-requested retryAfter duration."""
-    total_wait = max(0.5, float(wait_seconds) + 0.25)  # +250ms buffer so the window cleanly clears
-    progress_bar = status_placeholder.progress(
-        0.0,
-        text=f"⏳ Rate limit exceeded (attempt {attempt}/{MAX_RATE_LIMIT_RETRIES}). Retrying in {total_wait:.1f}s...",
-    )
+def wait_with_progress(wait_seconds: float, status_placeholder, label: str) -> None:
+    """Display a live countdown progress bar outside of cached functions."""
+    total_wait = max(0.25, float(wait_seconds))
+    progress_bar = status_placeholder.progress(0.0, text=f"{label} ({total_wait:.1f}s)...")
     start_time = time.time()
     while True:
         elapsed = time.time() - start_time
@@ -74,22 +72,17 @@ def wait_with_progress(wait_seconds: float, status_placeholder, attempt: int) ->
             break
         progress_bar.progress(
             min(1.0, elapsed / total_wait),
-            text=f"⏳ Rate limit exceeded (attempt {attempt}/{MAX_RATE_LIMIT_RETRIES}). Auto-retrying in {remaining:.1f}s...",
+            text=f"{label}: {remaining:.1f}s remaining...",
         )
         time.sleep(min(0.2, remaining))
     progress_bar.empty()
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def _cached_http_get(
-    url: str,
-    params_tuple: Tuple[Tuple[str, Any], ...],
-    _api_key: str,
-    _status_placeholder: Any,
-) -> Dict[str, Any]:
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def _pure_cached_get(url: str, params_tuple: Tuple[Tuple[str, Any], ...], _api_key: str) -> Dict[str, Any]:
     """
-    Execute cached HTTP GET with baseline 12.2s pacing (<=5 calls/min)
-    plus dynamic `retryAfter` auto-retry if a 429 still occurs.
+    Pure cached HTTP GET: contains NO UI elements or st.session_state mutations
+    so Streamlit replays cached responses cleanly and reliably.
     """
     headers = {
         "X-Api-Key": _api_key,
@@ -97,55 +90,33 @@ def _cached_http_get(
         "User-Agent": "AuroraAirHK-TransferAnalyzer/1.0",
     }
     params = dict(params_tuple)
+    resp = requests.get(url, headers=headers, params=params, timeout=(5, 15))
 
-    # 1. Baseline pacing: enforce >= 12.2s since the previous uncached HTTP call
-    last_call_ts = st.session_state.get("last_http_call_ts", 0.0)
-    elapsed_since_last = time.time() - last_call_ts
-    if last_call_ts > 0 and elapsed_since_last < MIN_SECONDS_BETWEEN_CALLS:
-        pace_wait = MIN_SECONDS_BETWEEN_CALLS - elapsed_since_last
-        bar = _status_placeholder.progress(0.0, text=f"⏱️ Pacing requests ({pace_wait:.1f}s)...")
-        start_pace = time.time()
-        while True:
-            rem = pace_wait - (time.time() - start_pace)
-            if rem <= 0:
-                break
-            bar.progress(min(1.0, (pace_wait - rem) / pace_wait), text=f"⏱️ Pacing next request in {rem:.1f}s...")
-            time.sleep(min(0.2, rem))
-        bar.empty()
+    # Parse JSON body even on HTTP 429 so retryAfter can be inspected by the caller
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
 
-    # 2. Fire request with dynamic retryAfter fallback
-    for attempt in range(1, MAX_RATE_LIMIT_RETRIES + 1):
-        st.session_state["last_http_call_ts"] = time.time()
-        resp = requests.get(url, headers=headers, params=params, timeout=(5, 15))
+    if resp.status_code == 429 or (isinstance(body, dict) and body.get("code") == "rate_limit_exceeded"):
+        retry_after = 12.0
+        if isinstance(body, dict) and body.get("retryAfter") is not None:
+            retry_after = float(body["retryAfter"])
+        else:
+            header_retry = resp.headers.get("Retry-After")
+            if header_retry and header_retry.isdigit():
+                retry_after = float(header_retry)
+        # Raise a custom exception so @st.cache_data does NOT cache rate-limit errors
+        raise RateLimitError(retry_after=retry_after)
 
-        is_rate_limited = resp.status_code == 429
-        retry_after: Optional[float] = None
+    resp.raise_for_status()
+    return body if isinstance(body, dict) else {}
 
-        try:
-            body = resp.json()
-            if isinstance(body, dict) and body.get("code") == "rate_limit_exceeded":
-                is_rate_limited = True
-                if body.get("retryAfter") is not None:
-                    retry_after = float(body["retryAfter"])
-        except ValueError:
-            body = None
 
-        if is_rate_limited:
-            if retry_after is None:
-                header_retry = resp.headers.get("Retry-After")
-                retry_after = float(header_retry) if header_retry and header_retry.isdigit() else 12.0
-
-            if attempt >= MAX_RATE_LIMIT_RETRIES:
-                resp.raise_for_status()
-                raise RuntimeError(f"Rate limit exceeded after {MAX_RATE_LIMIT_RETRIES} retries.")
-
-            wait_with_progress(retry_after, _status_placeholder, attempt)
-            continue
-
-        resp.raise_for_status()
-        return body if isinstance(body, dict) else resp.json()
-
-    raise RuntimeError("Unexpected exit from HTTP retry loop.")
+class RateLimitError(Exception):
+    def __init__(self, retry_after: float):
+        self.retry_after = retry_after
+        super().__init__(f"Rate limit exceeded (retryAfter={retry_after}s)")
 
 
 def fetch_trips_page(
@@ -161,7 +132,10 @@ def fetch_trips_page(
     api_key: str,
     status_placeholder,
 ) -> Dict[str, Any]:
-    """Fetch a single trips page using Streamlit cache and dynamic rate-limit retry."""
+    """
+    Orchestrates cache lookup, 12.2s baseline pacing on uncached calls,
+    and automatic retry using server `retryAfter` if a 429 still occurs.
+    """
     params = {
         "originId": origin_id,
         "destinationId": destination_id,
@@ -176,11 +150,41 @@ def fetch_trips_page(
     }
     params_tuple = tuple(sorted(params.items()))
 
-    if "fetched_cache_keys" not in st.session_state:
-        st.session_state["fetched_cache_keys"] = set()
-    st.session_state["fetched_cache_keys"].add(params_tuple)
+    if "cache_timestamps" not in st.session_state:
+        st.session_state["cache_timestamps"] = {}
 
-    return _cached_http_get(API_BASE_URL, params_tuple, api_key, status_placeholder)
+    now = time.time()
+    cached_at = st.session_state["cache_timestamps"].get(params_tuple)
+    is_cached = cached_at is not None and (now - cached_at) < CACHE_TTL_SECONDS
+
+    # Only pace when we actually need to hit the network (cache miss)
+    if not is_cached:
+        last_call_ts = st.session_state.get("last_http_call_ts", 0.0)
+        elapsed_since_last = now - last_call_ts
+        if last_call_ts > 0 and elapsed_since_last < MIN_SECONDS_BETWEEN_CALLS:
+            pace_wait = MIN_SECONDS_BETWEEN_CALLS - elapsed_since_last
+            wait_with_progress(pace_wait, status_placeholder, "⏱️ Pacing next API call")
+
+    for attempt in range(1, MAX_RATE_LIMIT_RETRIES + 1):
+        try:
+            if not is_cached:
+                st.session_state["last_http_call_ts"] = time.time()
+
+            payload = _pure_cached_get(API_BASE_URL, params_tuple, api_key)
+            st.session_state["cache_timestamps"][params_tuple] = time.time()
+            return payload
+
+        except RateLimitError as rl_err:
+            is_cached = False
+            if attempt >= MAX_RATE_LIMIT_RETRIES:
+                raise RuntimeError(f"Rate limit exceeded after {MAX_RATE_LIMIT_RETRIES} retries.")
+            wait_with_progress(
+                rl_err.retry_after + 0.3,
+                status_placeholder,
+                f"⏳ Rate limited (retry {attempt}/{MAX_RATE_LIMIT_RETRIES})",
+            )
+
+    raise RuntimeError("Unexpected exit from fetch retry loop.")
 
 
 # -----------------------------------------------------------------------------
@@ -654,7 +658,7 @@ def render_route_dashboard(route_df: pd.DataFrame, route_pag_df: pd.DataFrame, s
 # -----------------------------------------------------------------------------
 def main():
     st.title("✈️ AirlineSim Transfer & Connection Analyzer")
-    st.caption("Paine Server • Bidirectional O&D Transfer Benchmarking (Dynamic Auto-Retry on Rate Limit)")
+    st.caption("Paine Server • Bidirectional O&D Transfer Benchmarking (12.2s Pacing + Auto-Retry)")
 
     iata_map, id_to_iata = load_airports("airports.json")
     if not iata_map:
@@ -713,13 +717,20 @@ def main():
         )
 
         st.divider()
-        st.subheader("🛡️ Rate-Limit Handling")
-        cached_count = len(st.session_state.get("fetched_cache_keys", set()))
-        st.metric(label="Cached Queries (10m TTL)", value=f"{cached_count} query(ies)")
-        st.caption(
-            "Fires immediately with no artificial cooldown; if `rate_limit_exceeded` occurs, "
-            "automatically pauses for the exact `retryAfter` seconds and retries."
+        st.subheader("🛡️ Rate-Limit & Cache")
+        now = time.time()
+        active_cache_count = sum(
+            1 for ts in st.session_state.get("cache_timestamps", {}).values()
+            if (now - ts) < CACHE_TTL_SECONDS
         )
+        st.metric(label="Active Cached Queries (10m TTL)", value=f"{active_cache_count}")
+        st.caption(
+            "Uncached requests pace at **12.2s/call** (≤5/min) and auto-retry using `retryAfter` on 429s."
+        )
+        if st.button("🗑️ Clear API Cache", use_container_width=True):
+            _pure_cached_get.clear()
+            st.session_state["cache_timestamps"] = {}
+            st.toast("API cache cleared.")
 
     # -------------------------------------------------------------------------
     # Main Input Panel: One Line per Route Pair -> Two One-Way Queries
@@ -784,7 +795,7 @@ def main():
         route_breakdown = ", ".join(f"{t['sector']} ({'/'.join(t['classes'])})" for t in valid_tasks)
         st.info(
             f"**Planned Workload:** {len(valid_tasks)} directional route(s) · {total_class_pairs} class query(ies) "
-            f"× {max_pages} page(s) = **{total_planned_queries} API call(s)** (auto-retries using server `retryAfter` if rate-limited)\n\n"
+            f"× {max_pages} page(s) = **{total_planned_queries} API call(s)** (12.2s pacing on uncached calls)\n\n"
             f"**Queue:** {route_breakdown}"
         )
     else:
@@ -798,7 +809,7 @@ def main():
     )
 
     # -------------------------------------------------------------------------
-    # Execution Loop with Dynamic Rate-Limit Auto-Retry
+    # Execution Loop with Pure Caching & Paced Retries
     # -------------------------------------------------------------------------
     if run_clicked and total_planned_queries > 0:
         all_rows: List[Dict[str, Any]] = []
@@ -817,7 +828,7 @@ def main():
                     query_index += 1
                     overall_progress.progress(
                         (query_index - 1) / total_planned_queries,
-                        text=f"Requesting {sector_label} [{svc_class}] (Page {page_num + 1}/{max_pages}) — Query {query_index}/{total_planned_queries}...",
+                        text=f"Loading {sector_label} [{svc_class}] (Page {page_num + 1}/{max_pages}) — Query {query_index}/{total_planned_queries}...",
                     )
 
                     try:
