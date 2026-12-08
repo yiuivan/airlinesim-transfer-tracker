@@ -18,7 +18,8 @@ st.set_page_config(
 )
 
 API_BASE_URL = "https://paine.airlinesim.aero/api/v2/distribution-system/trips"
-MAX_RATE_LIMIT_RETRIES = 5
+MAX_RATE_LIMIT_RETRIES = 10
+MIN_SECONDS_BETWEEN_CALLS = 12.2
 DEFAULT_MY_CARRIER_ID = 3313  # Aurora Air HK (FA)
 
 
@@ -87,8 +88,8 @@ def _cached_http_get(
     _status_placeholder: Any,
 ) -> Dict[str, Any]:
     """
-    Execute cached HTTP GET with automatic retry on `rate_limit_exceeded`
-    using the dynamic `retryAfter` seconds returned by the API.
+    Execute cached HTTP GET with baseline 12.2s pacing (<=5 calls/min)
+    plus dynamic `retryAfter` auto-retry if a 429 still occurs.
     """
     headers = {
         "X-Api-Key": _api_key,
@@ -97,10 +98,26 @@ def _cached_http_get(
     }
     params = dict(params_tuple)
 
+    # 1. Baseline pacing: enforce >= 12.2s since the previous uncached HTTP call
+    last_call_ts = st.session_state.get("last_http_call_ts", 0.0)
+    elapsed_since_last = time.time() - last_call_ts
+    if last_call_ts > 0 and elapsed_since_last < MIN_SECONDS_BETWEEN_CALLS:
+        pace_wait = MIN_SECONDS_BETWEEN_CALLS - elapsed_since_last
+        bar = _status_placeholder.progress(0.0, text=f"⏱️ Pacing requests ({pace_wait:.1f}s)...")
+        start_pace = time.time()
+        while True:
+            rem = pace_wait - (time.time() - start_pace)
+            if rem <= 0:
+                break
+            bar.progress(min(1.0, (pace_wait - rem) / pace_wait), text=f"⏱️ Pacing next request in {rem:.1f}s...")
+            time.sleep(min(0.2, rem))
+        bar.empty()
+
+    # 2. Fire request with dynamic retryAfter fallback
     for attempt in range(1, MAX_RATE_LIMIT_RETRIES + 1):
+        st.session_state["last_http_call_ts"] = time.time()
         resp = requests.get(url, headers=headers, params=params, timeout=(5, 15))
 
-        # Check for HTTP 429 or JSON rate_limit_exceeded payload
         is_rate_limited = resp.status_code == 429
         retry_after: Optional[float] = None
 
@@ -116,7 +133,7 @@ def _cached_http_get(
         if is_rate_limited:
             if retry_after is None:
                 header_retry = resp.headers.get("Retry-After")
-                retry_after = float(header_retry) if header_retry and header_retry.isdigit() else 5.0
+                retry_after = float(header_retry) if header_retry and header_retry.isdigit() else 12.0
 
             if attempt >= MAX_RATE_LIMIT_RETRIES:
                 resp.raise_for_status()
